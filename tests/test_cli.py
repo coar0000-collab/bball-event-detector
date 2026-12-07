@@ -698,7 +698,18 @@ def test_judge_shots_judges_each_shot_on_its_own_frame_and_resumes(tmp_path, cap
     assert abs(float(rows[0]["ff_k1"]) - (-0.22)) < 0.035
     assert (tmp_path / "img" / "shot_1_50.jpg").exists() and (tmp_path / "img" / "shot_1_50.json").exists()
     # 다시 돌리면 끝난 슛은 다시 맞추지 않는다
-    monkeypatch.setattr(cli._FrameFitter, "candidates", lambda self, raw: (_ for _ in ()).throw(AssertionError("refit")))
+    monkeypatch.setattr(cli._FrameFitter, "candidates", lambda self, raw, **kw: (_ for _ in ()).throw(AssertionError("refit")))
     cli.main(args)
     rows2 = list(csv.DictReader(open(out, encoding="utf-8")))
     assert [r["points"] for r in rows2] == ["3", "2", ""]
+
+
+def test_basket_side_of_anchor_view():
+    """기준 화면에 보이는 골대 쪽: 한쪽 골대만 보이면 그쪽, 코트 전체가 보이면 None (judge-shots 가 공격 골대 쪽 기준 화면만 씀)."""
+    def H_of(scale, shift_px):
+        return np.array([[scale, 0, shift_px], [0, scale, 40.0], [0, 0, 1.0]])
+
+    shape = (720, 1280, 3)
+    assert cli._basket_side(H_of(80, 0), shape, FIBA) == "left"
+    assert cli._basket_side(H_of(80, -1100), shape, FIBA) == "right"
+    assert cli._basket_side(H_of(40, 50), shape, FIBA) is None

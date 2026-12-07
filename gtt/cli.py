@@ -10,6 +10,7 @@ import csv
 import dataclasses
 import json
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -1235,6 +1236,25 @@ def cmd_cam_check(a):
         print(f"저장: {a.out}")
 
 
+def _basket_side(H: np.ndarray, shape, spec) -> str | None:
+    """화면에 보이는 골대 쪽: 림이나 자유투 라인 가운데가 화면 안에 있는 쪽이 하나뿐이면 그쪽, 아니면 None."""
+    h, w = shape[:2]
+    mid = H @ np.array([spec.length / 2, spec.width / 2, 1.0])
+    seen = []
+    for side in ("left", "right"):
+        rx, ry = spec.rim(side)
+        fx = spec.key_length if side == "left" else spec.length - spec.key_length
+        for x, y in ((rx, ry), (fx, ry)):
+            q = H @ np.array([x, y, 1.0])
+            if q[2] * mid[2] <= 0:
+                continue
+            u, v = q[0] / q[2], q[1] / q[2]
+            if 0 <= u < w and 0 <= v < h:
+                seen.append(side)
+                break
+    return seen[0] if len(seen) == 1 else None
+
+
 class _FrameFitter:
     """화면 하나의 렌즈 휨 k1 과 코트 H 를 기준 캘리브레이션 화면들에서 옮겨 와 맞춘다 (frame-fit·judge-shots 공용).
 
@@ -1272,7 +1292,9 @@ class _FrameFitter:
             img_a = la.undistort(raw_a) if la is not None else raw_a
             ign_a = canvas_ignore(la, graphics_raw) if la is not None else graphics_raw
             kp, des = self._feats(img_a, ign_a)
-            self.anchors.append((Path(c).stem, H, kp, des))
+            self.anchors.append((Path(c).stem, H, kp, des, _basket_side(H, img_a.shape, spec)))
+        kr = {"left": "왼쪽", "right": "오른쪽", None: "양쪽/모름"}
+        print("기준 화면: " + ", ".join(f"{n}({kr[sd]})" for n, _, _, _, sd in self.anchors))
 
     def lens_of(self, k):
         from .lens import Lens
@@ -1293,9 +1315,12 @@ class _FrameFitter:
         m = None if ign is None else np.where(cv2.dilate(ign.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0, 0, 255).astype(np.uint8)
         return self.orb.detectAndCompute(g, m)
 
-    def candidates(self, raw) -> list[dict]:
-        """k1 × 기준 화면마다 후보 하나씩: {k, anchor, H, score, sup, ok, inliers}."""
+    def candidates(self, raw, side: str | None = None) -> list[dict]:
+        """k1 × 기준 화면마다 후보 하나씩: {k, anchor, H, score, sup, ok, inliers}.
+        side(공격 골대)를 주면 다른 쪽 골대만 보이는 기준 화면은 쓰지 않는다 (관중석이 비슷한 반대쪽 골대로 이어지는 착각을 막고
+        시간도 절반). 골대 쪽을 모르는 기준 화면(양쪽이 다 보이거나 안 보임)은 쓴다."""
         out = []
+        anchors = [a for a in self.anchors if side is None or a[4] is None or a[4] == side]
         for k in self.ks:
             lt = self.lens_of(k)
             img = lt.undistort(raw)
@@ -1303,7 +1328,7 @@ class _FrameFitter:
             kp2, d2 = self._feats(img, ign)
             if d2 is None or len(kp2) < 40:
                 continue
-            for name, Ha, kp1, d1 in self.anchors:
+            for name, Ha, kp1, d1, _ in anchors:
                 if d1 is None:
                     continue
                 m = self.matcher.match(d1, d2)
@@ -1395,7 +1420,7 @@ def cmd_frame_fit(a):
     rows = []
     for t in a.t:
         raw = raw_v.frame_at(float(t))
-        cands = ff.candidates(raw)
+        cands = ff.candidates(raw, side=a.side)
         best, info, members = ff.choose(raw, cands)
         if best is None:
             print(f"{t:.2f}s: 기준 화면과 못 맞춤")
@@ -1478,7 +1503,9 @@ def cmd_judge_shots(a):
         side = r.get("side") if r.get("side") in ("left", "right") else a.side
         foot = r.get("foot_point") if r.get("foot_point") in ("mid", "toe") else "mid"
         raw = raw_v.frame_at(t)
-        best, info, members = ff.choose(raw, ff.candidates(raw))
+        t0 = time.time()
+        best, info, members = ff.choose(raw, ff.candidates(raw, side=side))
+        took = time.time() - t0
         for k in _CALL_KEYS + _FF_KEYS + ("court_points", "h_source", "h_gap_s", "h_agree_m", "h_votes", "h_cam_px", "h_reject"):
             r2.pop(k, None)
         is_ft = str(r.get("zone", "")).upper() == "FT"
@@ -1526,7 +1553,8 @@ def cmd_judge_shots(a):
               f"라인까지 {r2['margin_m']}m ({r2['ff_margin_lo']}~{r2['ff_margin_hi']})"
               + (" 라인근처" if call.near_line else "") + (" 기준 화면끼리 갈림" if split else "")
               + f"  [k1 {best['k']:+.2f} 일치율 {best['score']:.2f} 같은 자리 {info['votes']}/{info['routes']} 기준 {best['anchor']}"
-              + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표)" if info["rival_score"] != "" else "") + "]")
+              + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표)" if info["rival_score"] != "" else "")
+              + f", {took:.0f}초]")
         if img_dir is not None:
             stem = f"shot_{t:.2f}".replace(".", "_")
             ff.save(img_dir, stem, raw, t, best, info)
@@ -2182,6 +2210,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--k-step", type=float, default=0.02)
     q.add_argument("--wide-px", type=float, default=24.0, help="12px 창 정합이 0.8 에 못 미치면 이 창으로도")
     q.add_argument("--agree-m", type=float, default=0.3, help="두 후보가 코트를 이 m(중앙값) 안으로 같게 보면 같은 자리")
+    q.add_argument("--side", choices=["left", "right"], default=None,
+                   help="화면의 골대 쪽. 주면 다른 쪽 골대만 보이는 기준 화면은 쓰지 않음")
     q.add_argument("--min-score", type=float, default=0.65, help="투표에 넣을 후보의 최소 일치율")
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
