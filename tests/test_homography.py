@@ -558,3 +558,36 @@ def test_line_mask_keeps_cream_lines_on_wood_but_not_colored_things():
     assert m[121, 50:250].max() == 0  # 진한 색 줄은 빠짐
     assert m[30, :].max() == 0 and m[170, :].max() == 0  # 바닥은 빠짐
     assert HG.line_mask(img, chroma_margin=-1000)[61, 50:250].max() == 0  # 예전 기준(절대 70)이면 크림 선이 다 빠진다
+
+
+def test_key_paint_fit_catches_key_shifted_where_lines_hidden():
+    """칠해진 키 바닥색으로 H 의 키 자리를 확인한다: 맞는 H 는 1 가까이, 0.3m 밀린 H 는 눈에 띄게 낮다.
+    선수에 여기저기 가려도 순서는 그대로 (실제 D201 5053s: 혼전 화면에서 흰 선 정합이 기준 화면 6/6 모두 키를 밀린 자리로 끌고 감)."""
+    import cv2
+
+    from gtt.court import court_polylines
+
+    top, T = HG.render_topdown(FIBA, px_per_m=40)
+    for sd in ("L", "R"):
+        cv2.fillPoly(top, [HG.project(T, court_polylines(FIBA)[f"{sd}_key"]).astype(np.int32)], (150, 80, 40))
+    HG.draw_court(top, T, FIBA, (255, 255, 255), 3)
+    h, w = top.shape[:2]
+    Hc = cv2.getPerspectiveTransform(np.float32([[0, 0], [w, 0], [w, h], [0, h]]), _DST0)
+    img = cv2.warpPerspective(top, Hc, (1280, 720), borderValue=(40, 40, 40))
+    H = Hc @ T
+    cols = HG.key_paint_colors(img, H, FIBA)
+    assert cols is not None
+    rng = np.random.default_rng(0)
+    for _ in range(25):  # 선수
+        c = (int(rng.integers(200, 1100)), int(rng.integers(150, 600)))
+        cv2.ellipse(img, c, (18, 45), 0, 0, 360, (int(rng.integers(0, 255)), 20, int(rng.integers(0, 255))), -1)
+
+    def fit(dx, dy):
+        return HG.key_paint_fit(img, H @ np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1.0]]), cols, FIBA)[0]
+
+    good = fit(0, 0)
+    assert good > 0.9
+    assert fit(0.3, 0) < good - 0.06 and fit(0, 0.3) < good - 0.06 and fit(0.3, 0.3) < good - 0.12
+    # 페인트 없는 코트는 판단하지 않음
+    plain = cv2.warpPerspective(HG.render_topdown(FIBA, px_per_m=40)[0], Hc, (1280, 720), borderValue=(40, 40, 40))
+    assert HG.key_paint_colors(plain, H, FIBA) is None and HG.key_paint_fit(plain, H, None, FIBA) == (None, 0)

@@ -560,6 +560,93 @@ def key_area(H: np.ndarray, spec: CourtSpec = FIBA) -> float:
     return tot
 
 
+def _key_samples(spec: CourtSpec, band: tuple = (0.15, 0.6), step: float = 0.08):
+    """골대마다 키 가장자리 세 곳(긴 변 둘, 자유투 라인)의 (안쪽 띠 점들, 바깥 띠 점들) 코트 좌표.
+    띠는 라인에서 band 만큼 떨어진 곳(라인 자체는 흰색이라 뺀다). 베이스라인 쪽은 바깥이 코트 밖이라 쓰지 않는다.
+    가장자리마다 따로 보는 것은, 키가 한쪽으로 0.3m 만 밀려도 그쪽 가장자리 띠의 색이 바뀌기 때문 (키 전체 넓이로 보면
+    안쪽 대부분은 그대로 페인트라 티가 안 난다)."""
+    m, kw, KL = spec.width / 2, spec.key_width / 2, spec.key_length
+    d = np.arange(band[0], band[1] + 1e-9, step)
+    along_x = np.arange(0.3, KL - 0.3 + 1e-9, step)
+    along_y = np.arange(m - kw + 0.3, m + kw - 0.3 + 1e-9, step)
+    edges = []
+    for sgn, y0 in ((-1.0, m - kw), (1.0, m + kw)):  # 긴 변: 안쪽은 가운데(m) 방향
+        X, D = np.meshgrid(along_x, d)
+        X, D = X.ravel(), D.ravel()
+        edges.append((np.stack([X, y0 - sgn * D], 1), np.stack([X, y0 + sgn * D], 1)))
+    Y, D = np.meshgrid(along_y, d)
+    Y, D = Y.ravel(), D.ravel()
+    edges.append((np.stack([KL - D, Y], 1), np.stack([KL + D, Y], 1)))  # 자유투 라인
+    flip = lambda p: np.stack([spec.length - p[:, 0], p[:, 1]], 1)  # noqa: E731
+    return {"left": edges, "right": [(flip(a), flip(b)) for a, b in edges]}
+
+
+def _lab_at(frame: np.ndarray, H: np.ndarray, pts: np.ndarray, ignore: np.ndarray | None) -> np.ndarray:
+    h, w = frame.shape[:2]
+    uv = project(H, pts)
+    ok = _visible(uv, w, h, ignore, border=1)
+    if not ok.any():
+        return np.zeros((0, 3), np.float32)
+    ui = np.round(uv[ok]).astype(int)
+    px = frame[ui[:, 1], ui[:, 0]].reshape(-1, 1, 3)
+    return cv2.cvtColor(px, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+
+
+def key_paint_colors(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, ignore: np.ndarray | None = None,
+                     min_samples: int = 150):
+    """맞는 H(캘리브레이션 화면)로 키 가장자리 안쪽 페인트색과 바깥 바닥색(Lab 중앙값)을 잰다. 보이는 골대만. 둘이 Lab 에서
+    15 넘게 다르지 않으면(페인트 없는 코트) None. 반환: (페인트 Lab, 바닥 Lab)."""
+    ins, outs = [], []
+    for edges in _key_samples(spec).values():
+        a = [_lab_at(frame, H, inner, ignore) for inner, _ in edges]
+        b = [_lab_at(frame, H, outer, ignore) for _, outer in edges]
+        if sum(map(len, a)) >= min_samples and sum(map(len, b)) >= min_samples:
+            ins += a
+            outs += b
+    if not ins:
+        return None
+    paint, wood = np.median(np.concatenate(ins), axis=0), np.median(np.concatenate(outs), axis=0)
+    if float(np.linalg.norm(paint - wood)) < 15.0:
+        return None
+    return paint, wood
+
+
+def key_paint_fit(frame: np.ndarray, H: np.ndarray, colors, spec: CourtSpec = FIBA, ignore: np.ndarray | None = None,
+                  min_votes: int = 25):
+    """칠해진 키가 H 로 투영한 키 자리와 맞는 정도(0~1)와 쓴 점 수. 흰 선이 선수에 가려도 키 바닥색은 넓게 보이므로,
+    흰 선 정합이 혼전 화면에서 모든 기준 화면을 같은 쪽으로 끌고 간 틀린 H(실제 D201 5053s: 키가 실제보다 아래·오른쪽,
+    기준 화면 6/6 이 같은 자리)를 가르려는 것. 키 가장자리마다 안쪽 띠의 페인트색 비율과 바깥 띠의 바닥색 비율을 평균하고,
+    보이는 가장자리들을 평균한다. 페인트·바닥 어느 쪽과도 멀면(선수·흰 선·그림자) 세지 않는다.
+    보이는 키가 없거나 점이 모자라면 (None, 점 수)."""
+    if colors is None:
+        return None, 0
+    paint, wood = colors
+    gap = float(np.linalg.norm(paint - wood))
+
+    def frac(pts, want_paint):
+        lab = _lab_at(frame, H, pts, ignore)
+        if not len(lab):
+            return 0, 0
+        dp = np.linalg.norm(lab - paint, axis=1)
+        dw = np.linalg.norm(lab - wood, axis=1)
+        is_p = (dp < dw) & (dp < gap)
+        is_w = (dw <= dp) & (dw < gap)
+        return int(is_p.sum() if want_paint else is_w.sum()), int(is_p.sum() + is_w.sum())
+
+    best = None
+    for edges in _key_samples(spec).values():
+        fits, n_all = [], 0
+        for inner, outer in edges:
+            gi, ni = frac(inner, True)
+            go, no = frac(outer, False)
+            if ni >= min_votes and no >= min_votes:
+                fits.append(0.5 * (gi / ni + go / no))
+                n_all += ni + no
+        if fits and (best is None or n_all > best[1]):
+            best = (float(np.mean(fits)), n_all)
+    return (None, 0) if best is None else best
+
+
 def _area_ok(H: np.ndarray, A0: float, spec: CourtSpec, lo: float, hi: float) -> bool:
     A = key_area(H, spec)
     return A0 != 0 and A * A0 > 0 and lo <= A / A0 <= hi

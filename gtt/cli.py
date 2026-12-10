@@ -1278,6 +1278,7 @@ class _FrameFitter:
         self.orb = HG.make_orb()
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         self.anchors = []
+        paints, woods = [], []
         for c in calibs:
             H, d = _load_calib(c)
             if d.get("t_sec") is None:
@@ -1293,6 +1294,15 @@ class _FrameFitter:
             ign_a = canvas_ignore(la, graphics_raw) if la is not None else graphics_raw
             kp, des = self._feats(img_a, ign_a)
             self.anchors.append((Path(c).stem, H, kp, des, _basket_side(H, img_a.shape, spec)))
+            cols = HG.key_paint_colors(img_a, H, spec, ignore=ign_a)
+            if cols is not None:
+                paints.append(cols[0])
+                woods.append(cols[1])
+        # 칠해진 키 색 (기준 화면들의 중앙값): 흰 선 정합이 모두 같은 쪽으로 끌려간 틀린 H 를 키 바닥색으로 확인
+        self.key_colors = (np.median(paints, axis=0), np.median(woods, axis=0)) if paints else None
+        if self.key_colors is not None:
+            print(f"키 페인트색 Lab {np.round(self.key_colors[0]).astype(int).tolist()}, 바닥색 "
+                  f"{np.round(self.key_colors[1]).astype(int).tolist()} (기준 화면 {len(paints)}장)")
         kr = {"left": "왼쪽", "right": "오른쪽", None: "양쪽/모름"}
         print("기준 화면: " + ", ".join(f"{n}({kr[sd]})" for n, _, _, _, sd in self.anchors))
 
@@ -1345,6 +1355,14 @@ class _FrameFitter:
                             "ok": bool(HG.support_ok(sup)), "inliers": int(inl.sum())})
         return out
 
+    def key_fit(self, raw, cand: dict):
+        """후보 H 로 본 칠해진 키 맞음 정도 (HG.key_paint_fit). 페인트 없는 코트·키가 안 보이면 None."""
+        if self.key_colors is None:
+            return None
+        k = cand["k"]
+        return HG.key_paint_fit(self.lens_of(k).undistort(raw), cand["H"], self.key_colors, self.spec,
+                                ignore=self.ignore_of(k))[0]
+
     def gap(self, a: dict, b: dict) -> float:
         from .lens import court_gap_m
 
@@ -1352,7 +1370,8 @@ class _FrameFitter:
 
     def choose(self, raw, cands: list[dict]):
         """(고른 후보 또는 None, 정보 dict, 같은 무리 후보들 — 기준 화면마다 가장 좋은 것)."""
-        info = {"votes": 0, "routes": 0, "rival_score": "", "rival_votes": "", "rival_gap_m": ""}
+        info = {"votes": 0, "routes": 0, "rival_score": "", "rival_votes": "", "rival_gap_m": "", "key_fit": "",
+                "rival_key_fit": ""}
         if not cands:
             return None, info, []
         pool = [c for c in cands if c["ok"] and c["score"] >= self.min_score] or cands
@@ -1386,11 +1405,14 @@ class _FrameFitter:
         for j in range(n):
             if agree[bi, j] and (pool[j]["anchor"] not in members or pool[j]["score"] > members[pool[j]["anchor"]]["score"]):
                 members[pool[j]["anchor"]] = pool[j]
-        info.update(votes=votes[bi], routes=len(by_anchor))
+        kf = self.key_fit(raw, pool[bi])
+        info.update(votes=votes[bi], routes=len(by_anchor), key_fit="" if kf is None else round(kf, 3))
         rivals = [j for j in range(n) if not agree[bi, j]]
         if rivals:
             r = max(rivals, key=lambda j: (votes[j], pool[j]["score"]))
-            info.update(rival_score=round(pool[r]["score"], 3), rival_votes=votes[r], rival_gap_m=round(float(gaps[bi, r]), 2))
+            rk = self.key_fit(raw, pool[r])
+            info.update(rival_score=round(pool[r]["score"], 3), rival_votes=votes[r], rival_gap_m=round(float(gaps[bi, r]), 2),
+                        rival_key_fit="" if rk is None else round(rk, 3))
         return pool[bi], info, list(members.values())
 
     def carry(self, raw_from, raw_to, cand: dict, refine: bool = True, max_move_m: float = 0.5) -> dict | None:
@@ -1466,7 +1488,8 @@ def cmd_frame_fit(a):
                      "agree_anchors": " ".join(sorted(m["anchor"] for m in members))})
         print(f"{t:.2f}s: k1 {best['k']:+.3f} 일치율 {best['score']:.3f} 줄 {sup[1]}/{sup[0]} 엇갈림 {sup[2]} "
               f"(기준 {best['anchor']}, 특징점 {best['inliers']}) 같은 자리 기준 화면 {info['votes']}/{info['routes']}"
-              + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표, {info['rival_gap_m']}m)"
+              + (f" 키 색 {info['key_fit']}" if info["key_fit"] != "" else "")
+              + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표, {info['rival_gap_m']}m, 키 색 {info['rival_key_fit']})"
                  if info["rival_score"] != "" else "")
               + "  " + " ".join(f"{kk:+.2f}:{ss:.2f}" for kk, ss in sorted(curve.items())))
         stem = f"frame_{t:.2f}".replace(".", "_")
@@ -1487,7 +1510,7 @@ def _shot_key(r: dict) -> str:
 
 _FF_KEYS = ("ff_k1", "ff_score", "ff_support", "ff_anchor", "ff_votes", "ff_routes", "ff_agree_anchors", "ff_rival_score",
             "ff_rival_votes", "ff_rival_gap_m", "ff_margin_lo", "ff_margin_hi", "ff_split", "ff_near_s", "ff_own_votes",
-            "ff_own_gap_m")
+            "ff_own_gap_m", "ff_key_fit", "ff_rival_key_fit")
 
 
 def _near_offsets(near_s: float, step: float) -> list[float]:
@@ -1560,7 +1583,8 @@ def cmd_judge_shots(a):
                 if cb is None:
                     continue
                 cm = [c for c in (ff.carry(raw2, raw, m, refine=False) for m in m2) if c is not None]
-                best, info, members, near_s = cb, dict(i2), cm, round(dt, 2)
+                kf = ff.key_fit(raw, cb)
+                best, info, members, near_s = cb, dict(i2, key_fit="" if kf is None else round(kf, 3)), cm, round(dt, 2)
                 break
         took = time.time() - t0
         for k in _CALL_KEYS + _FF_KEYS + ("court_points", "h_source", "h_gap_s", "h_agree_m", "h_votes", "h_cam_px", "h_reject"):
@@ -1601,6 +1625,7 @@ def cmd_judge_shots(a):
                    "ff_rival_score": info["rival_score"], "ff_rival_votes": info["rival_votes"],
                    "ff_rival_gap_m": info["rival_gap_m"], "ff_margin_lo": round(min(margins), 2),
                    "ff_margin_hi": round(max(margins), 2), "ff_split": split, "ff_near_s": near_s,
+                   "ff_key_fit": info.get("key_fit", ""), "ff_rival_key_fit": info.get("rival_key_fit", ""),
                    "ff_own_votes": "" if near_s == "" else own_votes,
                    "ff_own_gap_m": "" if near_s == "" or own is None else round(ff.gap(best, own), 2)})
         if r.get("line_call") in ("on", "behind"):
@@ -1612,6 +1637,7 @@ def cmd_judge_shots(a):
               f"라인까지 {r2['margin_m']}m ({r2['ff_margin_lo']}~{r2['ff_margin_hi']})"
               + (" 라인근처" if call.near_line else "") + (" 기준 화면끼리 갈림" if split else "")
               + f"  [k1 {best['k']:+.2f} 일치율 {best['score']:.2f} 같은 자리 {info['votes']}/{info['routes']} 기준 {best['anchor']}"
+              + (f" 키 색 {info['key_fit']}" if info.get("key_fit", "") != "" else "")
               + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표)" if info["rival_score"] != "" else "")
               + (f", 옆 화면 {near_s:+.2f}s 에서 옮겨 옴" if near_s != "" else "") + f", {took:.0f}초]")
         if img_dir is not None:

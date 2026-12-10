@@ -655,7 +655,7 @@ def test_frame_fit_votes_prefer_spot_where_anchors_agree(tmp_path):
     ff = cli._FrameFitter.__new__(cli._FrameFitter)
     ff.spec, ff.graphics_raw, ff.w, ff.h = FIBA, None, 1280, 720
     ff.agree_m, ff.min_score, ff.per_anchor = 0.3, 0.65, 4
-    ff._lenses, ff._ign = {}, {}
+    ff._lenses, ff._ign, ff.key_colors = {}, {}, None
     raw = Video(str(video)).frame_at(1.5)
     T = np.array([[1, 0, 1.2], [0, 1, 0.0], [0, 0, 1]])  # 코트에서 1.2m 옮겨진 자리
     right = {"k": -0.22, "H": Hb, "sup": (8, 7, 0), "ok": True, "inliers": 300}
