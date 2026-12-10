@@ -1522,6 +1522,104 @@ def _near_offsets(near_s: float, step: float) -> list[float]:
     return out
 
 
+def _parse_pt(s: str, lm: dict) -> tuple[str, tuple[float, float], tuple[float, float]]:
+    """'L_ft_bot=640,360' 또는 '5.8,5.05=640,360' (코트 x,y m = 원본 화면 u,v)."""
+    if "=" not in s:
+        sys.exit(f"--pt 형식: 이름=u,v 또는 x,y=u,v ({s})")
+    left, right = s.split("=", 1)
+    try:
+        u, v = (float(x) for x in right.split(","))
+    except ValueError:
+        sys.exit(f"--pt 화면 좌표를 읽을 수 없습니다: {s}")
+    left = left.strip()
+    if left in lm:
+        return left, tuple(map(float, lm[left])), (u, v)
+    try:
+        x, y = (float(q) for q in left.split(","))
+    except ValueError:
+        sys.exit(f"--pt 랜드마크 이름이 아니고 x,y 도 아닙니다: {left} (이름: {', '.join(sorted(lm))})")
+    return left, (x, y), (u, v)
+
+
+def cmd_calib_points(a):
+    """원본 화면에서 찾은 코트 랜드마크 화소 좌표(--pt 4개 이상)로 그 화면 하나의 코트 H 를 만든다 (창 없이).
+
+    주 카메라가 아닌 화면(골대 아래 낮은 카메라, 측면 카메라)은 기준 캘리브레이션 화면과 특징점이 이어지지 않아 frame-fit 이
+    안 된다 (실제 KBA D201: 806s·4825s). 그 화면에 보이는 키 모서리·자유투 라인 끝·코너 3점 끝 같은 점을 찍어 맞춘다.
+    렌즈 휨 k1 을 --k-min~--k-max 에서 바꿔 가며 찍은 점을 펴서 H 를 맞추고, --refine 이면 흰 선에 다시 맞춘 뒤
+    찍은 점에서 --max-point-px 안에 남는 것만 받는다. 고르기: 흰 선에 맞춘 것(줄 검사 통과, 일치율) → 찍은 점 오차.
+    점이 6개 이상이면 휨도 점만으로 정해지고, 4~5개면 k1 을 --k1 로 정해 주는 것이 낫다.
+    결과 JSON(t_sec, lens 포함)은 shot --calib·judge-shots 의 기준 화면으로 그대로 쓴다."""
+    from .lens import Lens, canvas_ignore
+
+    spec = _spec(a.spec)
+    raw_v = Video(a.video)
+    raw = raw_v.frame_at(float(a.t))
+    h, w = raw.shape[:2]
+    lm = C.landmarks(spec)
+    pts = [_parse_pt(s, lm) for s in a.pt]
+    if len(pts) < 4:
+        sys.exit("--pt 가 4개 이상 필요합니다")
+    names = [p[0] for p in pts]
+    court = np.array([p[1] for p in pts], float)
+    uv = np.array([p[2] for p in pts], float)
+    graphics_raw = _graphics_raw(raw_v, 0.0, raw_v.duration or 600.0, a.graphics_box, auto=not a.no_graphics_mask)
+    ks = [float(a.k1)] if a.k1 is not None else [round(float(k), 4) for k in np.arange(a.k_min, a.k_max + 1e-9, a.k_step)]
+    cands = []
+    for k in ks:
+        lens = Lens(k, w, h)
+        cu = lens.undistort_pts(uv) if not lens.is_identity else uv
+        H, _ = cv2.findHomography(court, cu, 0)
+        if H is None:
+            continue
+        H = H / H[2, 2]
+
+        def point_err(Hx):
+            p = HG.project(Hx, court)
+            p = lens.distort_pts(p) if not lens.is_identity else p
+            return float(np.mean(np.hypot(*(p - uv).T)))
+
+        canvas = lens.undistort(raw) if not lens.is_identity else raw
+        ign = canvas_ignore(lens, graphics_raw) if not lens.is_identity else graphics_raw
+        e0 = point_err(H)
+        sc, sup = HG.refine_homography(canvas, H, spec, iterations=0, ignore=ign, return_support=True)[1:]
+        Hb, eb = H, e0
+        if a.refine:
+            Hr, scr, supr = HG.refine_best(canvas, H, spec, ignore=ign, rounds=4, wide_px=int(a.wide_px))
+            er = point_err(Hr)
+            if er <= a.max_point_px and (HG.support_ok(supr), scr) > (HG.support_ok(sup), sc):
+                Hb, eb, sc, sup = Hr, er, scr, supr
+        cands.append({"k": k, "H": Hb, "err": eb, "err0": e0, "score": float(sc), "sup": tuple(sup),
+                      "ok": bool(HG.support_ok(sup)), "lens": lens, "canvas": canvas})
+    if not cands:
+        sys.exit("H 를 맞추지 못했습니다 (점이 한 직선 위에 몰렸는지 확인)")
+    if a.refine:
+        best = max(cands, key=lambda c: (c["ok"], round(c["score"], 2), -c["err"]))
+    else:
+        best = min(cands, key=lambda c: c["err0"])
+    for c in sorted(cands, key=lambda c: c["k"]):
+        print(f"k1 {c['k']:+.2f}: 찍은 점 오차 {c['err0']:.1f}px → {c['err']:.1f}px, 일치율 {c['score']:.3f} "
+              f"줄 {c['sup'][1]}/{c['sup'][0]}" + (" ←" if c is best else ""))
+    lens = best["lens"]
+    d = {"spec": spec.name, "t_sec": float(a.t), "H_court_to_image": best["H"].tolist(), "made_by": "calib-points",
+         "line_score": round(best["score"], 4), "support": list(best["sup"]), "point_err_px": round(best["err"], 2),
+         "points": [{"name": n, "court": list(map(float, c)), "uv": list(map(float, p))} for n, c, p in zip(names, court, uv)]}
+    if not lens.is_identity:
+        d["lens"] = lens.as_dict()
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    img = best["canvas"].copy()
+    HG.draw_court(img, best["H"], spec, (0, 255, 255), 2)
+    cu = lens.undistort_pts(uv) if not lens.is_identity else uv
+    for n, (pu, pv), q in zip(names, cu, HG.project(best["H"], court)):
+        cv2.circle(img, (int(round(pu)), int(round(pv))), 6, (0, 0, 255), 2)
+        cv2.circle(img, (int(round(q[0])), int(round(q[1]))), 2, (0, 255, 0), -1)
+        cv2.putText(img, n, (int(pu) + 8, int(pv) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+    image = a.image or str(Path(a.out).with_suffix(".jpg"))
+    cv2.imwrite(image, img)
+    print(f"저장: {a.out} (k1 {best['k']:+.2f}, 찍은 점 오차 {best['err']:.1f}px, 일치율 {best['score']:.3f}), 그림 {image}")
+
+
 def cmd_judge_shots(a):
     """슛마다 그 화면에서 코트를 따로 맞춰(frame-fit) 판정한다. 추적 없이 슛 화면 하나만 쓴다.
 
@@ -2303,6 +2401,24 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
     q.add_argument("--out-dir", required=True)
+
+    q = add("calib-points", cmd_calib_points, "랜드마크 화소 좌표(--pt)로 화면 하나의 코트 H 를 만듦 (창 없이, 주 카메라가 아닌 화면용)")
+    q.add_argument("--video", required=True)
+    q.add_argument("--t", type=float, required=True)
+    q.add_argument("--pt", action="append", required=True,
+                   help="이름=u,v (랜드마크 이름, 예 L_ft_bot=640,360) 또는 x,y=u,v (코트 m). 원본 화면 좌표. 4개 이상")
+    q.add_argument("--spec", default="FIBA", help=SPEC_HELP)
+    q.add_argument("--k1", type=float, default=None, help="렌즈 휨을 정해 줄 때 (0 = 휨 없음). 안 주면 --k-min~--k-max 에서 찾음")
+    q.add_argument("--k-min", type=float, default=-0.40)
+    q.add_argument("--k-max", type=float, default=0.0)
+    q.add_argument("--k-step", type=float, default=0.02)
+    q.add_argument("--refine", action="store_true", help="흰 선에 다시 맞춤 (찍은 점에서 --max-point-px 안에 남을 때만)")
+    q.add_argument("--max-point-px", type=float, default=6.0)
+    q.add_argument("--wide-px", type=float, default=24.0)
+    q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
+    q.add_argument("--no-graphics-mask", action="store_true")
+    q.add_argument("--image", default=None, help="겹친 그림 (기본: --out 과 같은 이름 .jpg)")
+    q.add_argument("--out", required=True)
 
     q = add("judge-shots", cmd_judge_shots, "슛마다 그 화면에서 frame-fit 으로 코트를 맞춰 판정 (추적 없이, 끊겨도 이어서)")
     q.add_argument("--shots", required=True, help="click-shots 결과 CSV (t_sec, u, v 필요, 원본 화면 좌표)")

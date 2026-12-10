@@ -745,3 +745,48 @@ def test_judge_shots_carries_fit_from_neighbouring_frame(tmp_path, capsys, monke
     assert r["h_source"] == "frame-fit-near" and r["ff_near_s"] == "-0.5" and r["ff_own_votes"] == "0", txt
     assert r["points"] == "3" and abs(float(r["margin_m"]) - 0.4) < 0.12, txt
     assert cli._near_offsets(1.0, 0.5) == [-0.5, 0.5, -1.0, 1.0]
+
+
+def test_calib_points_fits_view_from_clicked_landmarks(tmp_path, capsys):
+    """주 카메라가 아닌 화면은 기준 화면과 특징점이 이어지지 않아, 보이는 코트 랜드마크 화소 좌표로 그 화면 H 를 바로 만든다.
+    점이 6개 넘으면 렌즈 휨 k1 도 점만으로 찾는다. 결과는 shot --calib 에 그대로 쓴다."""
+    from test_lens import distorted_scene
+
+    raw, _, lens, Hc = distorted_scene(-0.14, shift=(30.0, -10.0))
+    video = tmp_path / "low.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+    for _ in range(10):
+        w.write(raw)
+    w.release()
+    lm = landmarks(FIBA)
+    names = ["L_key_baseline_bot", "L_key_baseline_top", "L_ft_bot", "L_ft_top", "L_corner3_arc_bot", "L_corner3_arc_top",
+             "L_arc_top", "center"]
+    args = ["calib-points", "--video", str(video), "--t", "0.5", "--no-graphics-mask", "--out", str(tmp_path / "c.json")]
+    rng = np.random.default_rng(3)
+    for n in names:
+        u, v = lens.distort_pts([HG.court_to_image(Hc, *lm[n])])[0] + rng.normal(0, 0.7, 2)  # 사람이 찍은 듯 1px 안팎 오차
+        args += ["--pt", f"{n}={u:.1f},{v:.1f}"]
+    u, v = lens.distort_pts([HG.court_to_image(Hc, 20.0, 3.0)])[0]
+    args += ["--pt", f"20,3={u:.1f},{v:.1f}"]  # 랜드마크 이름 대신 코트 좌표
+    cli.main(args)
+    txt = capsys.readouterr().out
+    d = json.loads((tmp_path / "c.json").read_text())
+    assert abs(d["lens"]["k1"] - (-0.14)) <= 0.03 and d["point_err_px"] < 2.0, txt
+    assert (tmp_path / "c.jpg").exists() and len(d["points"]) == 9
+    from gtt.lens import Lens
+
+    lb, H = Lens(**d["lens"]), np.array(d["H_court_to_image"])
+    for x, y in [(1.575 + 6.75, 7.5), (2.0, 1.5), (9.0, 13.0)]:
+        p = lb.distort_pts([HG.court_to_image(H, x, y)])[0]
+        q = lens.distort_pts([HG.court_to_image(Hc, x, y)])[0]
+        assert np.hypot(*(p - q)) < 4.0, (x, y)
+    th = np.radians(-35)
+    dd = FIBA.three_radius + 0.35 + FIBA.foot_reach
+    u, v = lens.distort_pts([HG.court_to_image(Hc, 1.575 + dd * np.cos(th), 7.5 + dd * np.sin(th))])[0]
+    cli.main(["shot", "--calib", str(tmp_path / "c.json"), "--u", str(u), "--v", str(v), "--side", "left"])
+    res = json.loads(capsys.readouterr().out)
+    assert res["points"] == 3 and abs(res["margin_m"] - 0.35) < 0.1, res
+    # 흰 선에 다시 맞춰도 찍은 점에서 벗어나지 않는다
+    cli.main(args + ["--refine", "--k-min", "-0.20", "--k-max", "-0.08", "--k-step", "0.06"])
+    d2 = json.loads((tmp_path / "c.json").read_text())
+    assert d2["point_err_px"] <= 6.0 and d2["line_score"] > 0.9, capsys.readouterr().out
