@@ -624,17 +624,19 @@ def test_frame_fit_finds_per_frame_lens_for_zoomed_view(tmp_path, capsys):
         assert np.hypot(*(p - q)) < 20.0, (x, y)
 
 
-def _ff_video(tmp_path):
-    """기준 화면 A(k1 -0.10, t=0), 대상 화면 B(k1 -0.22, 옆으로 돈 화면, t=1~2s), 기준 화면 C(k1 -0.16, t=2~3s)."""
+def _ff_video(tmp_path, pan_before=False):
+    """기준 화면 A(k1 -0.10, t=0), 대상 화면 B(k1 -0.22, 옆으로 돈 화면, t=1~2s), 기준 화면 C(k1 -0.16, t=2~3s).
+    pan_before: t=1.0~1.4s 는 B 보다 덜 돈 화면(같은 k1) — 슛 화면(1.5s) 바로 앞 화면."""
     from test_lens import distorted_scene
 
     raw_a, _, lens_a, Ha = distorted_scene(-0.10, shift=(0.0, 0.0))
     raw_b, _, lens_b, Hb = distorted_scene(-0.22, shift=(-90.0, 15.0))
+    raw_b0 = distorted_scene(-0.22, shift=(-60.0, 10.0))[0] if pan_before else raw_b
     raw_c, _, lens_c, Hc = distorted_scene(-0.16, shift=(40.0, -10.0))
     video = tmp_path / "zoom.avi"
     w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
     for i in range(30):
-        w.write(raw_a if i < 10 else raw_b if i < 20 else raw_c)
+        w.write(raw_a if i < 10 else raw_b0 if i < 15 else raw_b if i < 20 else raw_c)
     w.release()
     calibs = []
     for name, t, H, lens in [("A", 0.0, Ha, lens_a), ("C", 2.5, Hc, lens_c)]:
@@ -713,3 +715,33 @@ def test_basket_side_of_anchor_view():
     assert cli._basket_side(H_of(80, 0), shape, FIBA) == "left"
     assert cli._basket_side(H_of(80, -1100), shape, FIBA) == "right"
     assert cli._basket_side(H_of(40, 50), shape, FIBA) is None
+
+
+def test_judge_shots_carries_fit_from_neighbouring_frame(tmp_path, capsys, monkeypatch):
+    """슛 화면에서 기준 화면들이 한 자리로 모이지 않으면(선수에 라인이 가림 등) 바로 옆 화면에서 맞춘 것을 화면 이동으로
+    옮겨 와 판정한다 (h_source frame-fit-near, ff_near_s)."""
+    video, calibs, lens_b, Hb = _ff_video(tmp_path, pan_before=True)
+    th = np.radians(40)
+    dd = FIBA.three_radius + 0.4 + FIBA.foot_reach
+    u, v = lens_b.distort_pts([HG.court_to_image(Hb, 1.575 + dd * np.cos(th), 7.5 + dd * np.sin(th))])[0]
+    shots = tmp_path / "shots.csv"
+    with open(shots, "w", newline="", encoding="utf-8") as f:
+        wr = csv.DictWriter(f, fieldnames=["t_sec", "u", "v", "side", "zone", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.5, "u": f"{u:.1f}", "v": f"{v:.1f}", "side": "left", "zone": "", "team": "home"})
+    real = cli._FrameFitter.candidates
+    calls = []
+
+    def flaky(self, raw, side=None):
+        calls.append(1)
+        return [] if len(calls) == 1 else real(self, raw, side=side)  # 슛 화면만 못 맞춤
+
+    monkeypatch.setattr(cli._FrameFitter, "candidates", flaky)
+    out = tmp_path / "judged.csv"
+    cli.main(["judge-shots", "--shots", str(shots), "--video", str(video), "--calib", calibs[0], "--calib", calibs[1],
+              "--no-graphics-mask", "--k-min", "-0.28", "--k-max", "-0.16", "--k-step", "0.06", "--out", str(out)])
+    txt = capsys.readouterr().out
+    r = list(csv.DictReader(open(out, encoding="utf-8")))[0]
+    assert r["h_source"] == "frame-fit-near" and r["ff_near_s"] == "-0.5" and r["ff_own_votes"] == "0", txt
+    assert r["points"] == "3" and abs(float(r["margin_m"]) - 0.4) < 0.12, txt
+    assert cli._near_offsets(1.0, 0.5) == [-0.5, 0.5, -1.0, 1.0]

@@ -1390,6 +1390,33 @@ class _FrameFitter:
             info.update(rival_score=round(pool[r]["score"], 3), rival_votes=votes[r], rival_gap_m=round(float(gaps[bi, r]), 2))
         return pool[bi], info, list(members.values())
 
+    def carry(self, raw_from, raw_to, cand: dict, refine: bool = True, max_move_m: float = 0.5) -> dict | None:
+        """raw_from 화면에서 맞춘 후보를 바로 옆 시각 raw_to 화면으로 옮긴다 (같은 k1 로 편 두 화면 사이 특징점 변환).
+        refine 이면 raw_to 의 흰 선에 다시 맞추되, 다시 맞추며 코트가 max_move_m 넘게 옮겨지면 옮긴 그대로 둔다.
+        두 화면이 이어지지 않으면(화면 전환) None."""
+        k = cand["k"]
+        lt = self.lens_of(k)
+        ign = self.ignore_of(k)
+        c0, c1 = lt.undistort(raw_from), lt.undistort(raw_to)
+        mask = None if ign is None else np.where(cv2.dilate(ign.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0, 0, 255).astype(np.uint8)
+        M = HG.pair_motion(cv2.cvtColor(c0, cv2.COLOR_BGR2GRAY), cv2.cvtColor(c1, cv2.COLOR_BGR2GRAY), orb=self.orb,
+                           matcher=self.matcher, mask=mask)
+        if M is None:
+            return None
+        H1 = M @ cand["H"]
+        H1 = H1 / H1[2, 2]
+        out = dict(cand, H=H1)
+        if refine:
+            Hr, sc, sup = HG.refine_best(c1, H1, self.spec, ignore=ign, rounds=4, wide_px=self.wide_px)
+            from .lens import court_gap_m
+
+            if court_gap_m(H1, lt, Hr, lt, (self.h, self.w), self.spec) <= max_move_m:
+                out.update(H=Hr, score=float(sc), sup=tuple(sup), ok=bool(HG.support_ok(sup)))
+            else:
+                _, sc, sup = HG.refine_homography(c1, H1, self.spec, iterations=0, ignore=ign, return_support=True)
+                out.update(score=float(sc), sup=tuple(sup), ok=bool(HG.support_ok(sup)))
+        return out
+
     def save(self, out_dir: Path, stem: str, raw, t: float, best: dict, info: dict, extra: dict | None = None):
         lt = self.lens_of(best["k"])
         (out_dir / f"{stem}.json").write_text(json.dumps({
@@ -1456,7 +1483,17 @@ def _shot_key(r: dict) -> str:
 
 
 _FF_KEYS = ("ff_k1", "ff_score", "ff_support", "ff_anchor", "ff_votes", "ff_routes", "ff_agree_anchors", "ff_rival_score",
-            "ff_rival_votes", "ff_rival_gap_m", "ff_margin_lo", "ff_margin_hi", "ff_split")
+            "ff_rival_votes", "ff_rival_gap_m", "ff_margin_lo", "ff_margin_hi", "ff_split", "ff_near_s", "ff_own_votes",
+            "ff_own_gap_m")
+
+
+def _near_offsets(near_s: float, step: float) -> list[float]:
+    """슛 시각 옆 화면을 가까운 것부터: -step, +step, -2step, +2step ... (±near_s 까지)."""
+    out, d = [], step
+    while d <= near_s + 1e-9:
+        out += [-round(d, 3), round(d, 3)]
+        d += step
+    return out
 
 
 def cmd_judge_shots(a):
@@ -1505,6 +1542,23 @@ def cmd_judge_shots(a):
         raw = raw_v.frame_at(t)
         t0 = time.time()
         best, info, members = ff.choose(raw, ff.candidates(raw, side=side))
+        near_s, own, own_votes = "", None, info["votes"]
+        if a.near_s > 0 and (best is None or (info["votes"] < a.min_votes and info["routes"] >= a.min_votes)):
+            # 슛 화면에서 기준 화면들이 한 자리로 모이지 않으면(선수에 라인이 가림·흐림) 바로 옆 화면에서 맞춰 옮겨 온다
+            own = best
+            for dt in _near_offsets(a.near_s, a.near_step):
+                if t + dt < 0:
+                    continue
+                raw2 = raw_v.frame_at(t + dt)
+                b2, i2, m2 = ff.choose(raw2, ff.candidates(raw2, side=side))
+                if b2 is None or i2["votes"] < a.min_votes:
+                    continue
+                cb = ff.carry(raw2, raw, b2)
+                if cb is None:
+                    continue
+                cm = [c for c in (ff.carry(raw2, raw, m, refine=False) for m in m2) if c is not None]
+                best, info, members, near_s = cb, dict(i2), cm, round(dt, 2)
+                break
         took = time.time() - t0
         for k in _CALL_KEYS + _FF_KEYS + ("court_points", "h_source", "h_gap_s", "h_agree_m", "h_votes", "h_cam_px", "h_reject"):
             r2.pop(k, None)
@@ -1538,12 +1592,14 @@ def cmd_judge_shots(a):
             call.near_line = True
         r2.update(call.as_dict())
         r2["court_points"] = call.points
-        r2.update({"h_source": "frame-fit", "ff_k1": best["k"], "ff_score": round(best["score"], 3),
+        r2.update({"h_source": "frame-fit" if near_s == "" else "frame-fit-near", "ff_k1": best["k"], "ff_score": round(best["score"], 3),
                    "ff_support": "/".join(map(str, best["sup"])), "ff_anchor": best["anchor"], "ff_votes": info["votes"],
                    "ff_routes": info["routes"], "ff_agree_anchors": " ".join(sorted(m["anchor"] for m in members)),
                    "ff_rival_score": info["rival_score"], "ff_rival_votes": info["rival_votes"],
                    "ff_rival_gap_m": info["rival_gap_m"], "ff_margin_lo": round(min(margins), 2),
-                   "ff_margin_hi": round(max(margins), 2), "ff_split": split})
+                   "ff_margin_hi": round(max(margins), 2), "ff_split": split, "ff_near_s": near_s,
+                   "ff_own_votes": "" if near_s == "" else own_votes,
+                   "ff_own_gap_m": "" if near_s == "" or own is None else round(ff.gap(best, own), 2)})
         if r.get("line_call") in ("on", "behind"):
             r2["points"] = 2 if r["line_call"] == "on" else 3
         if is_ft:
@@ -1554,7 +1610,7 @@ def cmd_judge_shots(a):
               + (" 라인근처" if call.near_line else "") + (" 기준 화면끼리 갈림" if split else "")
               + f"  [k1 {best['k']:+.2f} 일치율 {best['score']:.2f} 같은 자리 {info['votes']}/{info['routes']} 기준 {best['anchor']}"
               + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표)" if info["rival_score"] != "" else "")
-              + f", {took:.0f}초]")
+              + (f", 옆 화면 {near_s:+.2f}s 에서 옮겨 옴" if near_s != "" else "") + f", {took:.0f}초]")
         if img_dir is not None:
             stem = f"shot_{t:.2f}".replace(".", "_")
             ff.save(img_dir, stem, raw, t, best, info)
@@ -1566,9 +1622,11 @@ def cmd_judge_shots(a):
             cv2.imwrite(str(img_dir / f"{stem}.jpg"), img)
         flush(rows[i + 1:])
     flush([])
-    n_ok = sum(1 for r in out if r.get("h_source") == "frame-fit")
-    n_low = sum(1 for r in out if r.get("h_source") == "frame-fit" and int(r.get("ff_votes") or 0) < 2)
-    print(f"저장: {a.out} ({len(out)}개, 판정 {n_ok}개, 같은 자리 기준 화면 2개 미만 {n_low}개)")
+    fit = [r for r in out if str(r.get("h_source", "")).startswith("frame-fit")]
+    n_low = sum(1 for r in fit if int(r.get("ff_votes") or 0) < a.min_votes)
+    n_near = sum(1 for r in fit if r.get("h_source") == "frame-fit-near")
+    print(f"저장: {a.out} ({len(out)}개, 판정 {len(fit)}개, 옆 화면에서 옮겨 옴 {n_near}개, "
+          f"같은 자리 기준 화면 {a.min_votes}개 미만 {n_low}개)")
 
 
 def cmd_hidden_lines(a):
@@ -2232,6 +2290,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--min-score", type=float, default=0.65)
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
+    q.add_argument("--min-votes", type=int, default=2, help="같은 자리로 모인 기준 화면이 이보다 적으면 옆 화면에서 맞춰 옮겨 옴")
+    q.add_argument("--near-s", type=float, default=1.0, help="옆 화면을 슛 시각 앞뒤 몇 초까지 볼지 (0 = 안 봄)")
+    q.add_argument("--near-step", type=float, default=0.5)
     q.add_argument("--img-dir", default=None, help="슛마다 겹친 그림(발 자리 빨간 원)과 그 화면 캘리브레이션 JSON")
     q.add_argument("--redo", action="store_true", help="--out 에 이미 있는 슛도 다시")
     q.add_argument("--out", default="out/shots_judged.csv")
