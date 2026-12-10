@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import itertools
 import json
 import sys
 import time
@@ -1549,18 +1550,55 @@ def _near_offsets(near_s: float, step: float) -> list[float]:
 
 
 _SPEC_FREE = {"three_radius", "three_corner_from_sideline", "rim_from_baseline"}  # 3점 줄을 빼고 H 를 다시 맞춘 뒤 잴 값
+_SPEC_FREE_SKIP = ("L_three", "R_three", "L_nc", "R_nc")  # 그때 H 맞추기에서 뺄 줄 (노차지 반원은 림 자리를 정하므로)
 _SPEC_PARAM_ELEMENTS = {  # 규격 값 → 그 값이 위치를 정하는 줄 (_line_elements 이름 끝)
     "three_radius": ("_arc",),
     "three_corner_from_sideline": ("_corner_a", "_corner_b", "_arc"),
-    "rim_from_baseline": ("_arc",),
+    "rim_from_baseline": ("_arc", "_nc"),
     "key_width": ("_key_a", "_key_b"),
-    "key_length": ("_ft",),
+    "key_length": ("_ft", "_ftc"),
+    "ft_circle_radius": ("_ftc",),
 }
+_ELEMENT_GROUPS = (("베이스라인", ("baseline_L", "baseline_R")), ("사이드라인", ("side_far", "side_near")),
+                   ("하프라인", ("halfcourt",)), ("키 변", ("_key_a", "_key_b")), ("자유투 라인", ("_ft",)),
+                   ("자유투 원", ("_ftc",)), ("노차지", ("_nc",)), ("코너", ("_corner_a", "_corner_b")), ("아크", ("_arc",)))
+
+
+def _line_center_dist(H, prep, pts, cap: int, min_pts: int = 10):
+    """코트 점들을 H 로 그렸을 때 흰 선 가운데(점 주변 ±cap 안 흰 픽셀 무게중심)까지 거리 px (없으면 cap). 보이는 점이
+    min_pts 보다 적으면 None. 선이 두꺼워도 가운데를 가른다."""
+    uv = HG.project(H, pts)
+    ok = HG._visible(uv, prep.w, prep.h, prep.ignore, border=2)
+    if ok.sum() < min_pts:
+        return None
+    ok &= HG._visible(uv, prep.w, prep.h, None, border=cap + 1)
+    ui = np.round(uv[ok]).astype(int)
+    cnt, sx, sy = prep.sums(cap)
+    c = cnt[ui[:, 1], ui[:, 0]]
+    has = c >= 2
+    dist = np.full(len(ui), float(cap))
+    cx, cy = sx[ui[has, 1], ui[has, 0]] / c[has], sy[ui[has, 1], ui[has, 0]] / c[has]
+    dist[has] = np.minimum(np.hypot(cx - uv[ok][has, 0], cy - uv[ok][has, 1]), cap)
+    return dist
+
+
+def _element_report(H, prep, spec, cap: int) -> str:
+    """줄 묶음별 흰 선 가운데까지 평균 거리 px (H 가 어느 줄에 맞고 어느 줄에서 어긋났는지)."""
+    els = HG._line_elements(dataclasses.replace(spec, hidden=(), skip=()))
+    out = []
+    for label, ends in _ELEMENT_GROUPS:
+        pts = [p for k, p in els if k.endswith(ends) or k in ends]
+        if not pts:
+            continue
+        d = _line_center_dist(H, prep, np.concatenate(pts), cap)
+        if d is not None:
+            out.append(f"{label} {np.mean(d):.1f}")
+    return ", ".join(out)
 
 
 def _rim_rescale(img, H, spec, prep):
-    """화면에 보이는 골대의 림을 중심으로 코트 크기를 바꿔 가며 다시 맞춘 H (HG.rescale_refit). 골대가 둘 다/하나도 안 보이면
-    두 림 다 해 보고 일치율이 높은 쪽. (H, 일치율, 크기 배율)"""
+    """화면에 보이는 골대의 림을 중심으로 코트 크기(x·y 따로)를 바꿔 가며 다시 맞춘 H (HG.rescale_refit). 골대가 둘 다/하나도
+    안 보이면 두 림 다 해 보고 일치율이 높은 쪽. (H, 일치율, (x 배율, y 배율))"""
     side = _basket_side(H, img.shape, spec)
     best = None
     for sd in ((side,) if side else ("left", "right")):
@@ -1621,61 +1659,70 @@ def cmd_spec_fit(a):
     cap = int(a.cap_px)
     free_views = None
     if not a.keep_h and not a.refine and any(n in _SPEC_FREE for n, _ in params):
-        sk = dataclasses.replace(spec, skip=tuple(spec.skip) + ("L_three", "R_three"))
+        sk = dataclasses.replace(spec, skip=tuple(spec.skip) + _SPEC_FREE_SKIP)
         free_views = []
         for vname, img, H, prep in views:
             s0 = HG.refine_homography(img, H, sk, iterations=0, prep=prep)[1]
             Hf, sf, scale = _rim_rescale(img, H, sk, prep)
             free_views.append((vname, img, Hf, prep))
-            print(f"{vname}: 3점 줄을 빼고 H 다시 맞춤 (나머지 줄 일치율 {s0:.3f} → {sf:.3f}, 림 중심 크기 {scale:.2f}배에서 출발, "
-                  f"코트 {HG.court_shift_m(H, Hf, img.shape, spec):.2f}m 옮겨짐)")
-    for name, vals in params:
-        ends = _SPEC_PARAM_ELEMENTS[name]
-        use_views = free_views if (free_views is not None and name in _SPEC_FREE) else views
-        print(f"[{name}] 지금 값 {getattr(spec, name)}  (값: 흰 선 가운데 {a.tol:g}px 안 비율 / 평균 거리 px, 화면별)")
+            print(f"{vname}: 3점 줄을 빼고 H 다시 맞춤 (나머지 줄 일치율 {s0:.3f} → {sf:.3f}, 림 중심 크기 x {scale[0]:.2f}·y {scale[1]:.2f}배에서 "
+                  f"출발, 코트 {HG.court_shift_m(H, Hf, img.shape, spec):.2f}m 옮겨짐)")
+            print(f"    줄별 px 전: {_element_report(H, prep, spec, cap)}")
+            print(f"    줄별 px 후: {_element_report(Hf, prep, spec, cap)}")
+
+    def measure(sv, ends, use_views):
+        """규격 sv 로 ends 줄만 그려 흰 선 가운데까지 거리. (2px 안 비율, 화면별 평균의 평균, 화면별 글) 또는 None."""
+        try:
+            els = HG._line_elements(dataclasses.replace(sv, hidden=()))
+        except ValueError:  # 예: 3점 반지름이 코너 직선까지 거리보다 짧음
+            return None
+        pts = [p for k, p in els if k.endswith(ends)]
+        if not pts:
+            return None
+        pts = np.concatenate(pts)
+        hits = tot = 0
+        meds, per = [], []
+        for vname, img, H, prep in use_views:
+            Hv = HG.refine_best(img, H, sv, rounds=4, prep=prep)[0] if a.refine else H
+            dist = _line_center_dist(Hv, prep, pts, cap)
+            if dist is None:
+                per.append("-")
+                continue
+            hits += int((dist <= a.tol).sum())
+            tot += len(dist)
+            meds.append(float(np.mean(dist)))
+            per.append(f"{float(np.mean(dist <= a.tol)):.0%}/{np.mean(dist):.1f}")
+        return (hits / tot, float(np.mean(meds)), per) if tot else None
+
+    groups = [params] if a.joint else [[p] for p in params]
+    for grp in groups:
+        names = [n for n, _ in grp]
+        ends = tuple(dict.fromkeys(e for n in names for e in _SPEC_PARAM_ELEMENTS[n]))
+        use_views = free_views if (free_views is not None and any(n in _SPEC_FREE for n in names)) else views
+        print(f"[{' × '.join(names)}] 지금 값 {' '.join(str(getattr(spec, n)) for n in names)}  "
+              f"(값: 흰 선 가운데 {a.tol:g}px 안 비율 / 평균 거리 px, 화면별)")
         table = []
-        for val in vals:
-            sv = dataclasses.replace(spec, **{name: val})
-            try:
-                HG._line_elements(dataclasses.replace(sv, hidden=()))
-            except ValueError:  # 예: 3점 반지름이 코너 직선까지 거리보다 짧음
-                print(f"  {val:7.3f}: 규격으로 그릴 수 없는 값 — 건너뜀")
+        for combo in itertools.product(*[vals for _, vals in grp]):
+            r = measure(dataclasses.replace(spec, **dict(zip(names, combo))), ends, use_views)
+            if r is None:
+                if len(grp) == 1:
+                    print(f"  {combo[0]:7.3f}: 규격으로 그릴 수 없거나 보이는 줄이 없음 — 건너뜀")
                 continue
-            hits = tot = 0
-            meds, per = [], []
-            for vname, img, H, prep in use_views:
-                Hv = HG.refine_best(img, H, sv, rounds=4, prep=prep)[0] if a.refine else H
-                pts = np.concatenate([p for k, p in HG._line_elements(dataclasses.replace(sv, hidden=())) if k.endswith(ends)])
-                uv = HG.project(Hv, pts)
-                ok = HG._visible(uv, prep.w, prep.h, prep.ignore, border=2)
-                if ok.sum() < 10:
-                    per.append("-")
-                    continue
-                # 흰 선 가운데까지 거리: 점 주변 ±cap 안 흰 픽셀 무게중심까지 (선이 두꺼워도 가운데를 가른다, 없으면 cap)
-                ok &= HG._visible(uv, prep.w, prep.h, None, border=cap + 1)
-                ui = np.round(uv[ok]).astype(int)
-                cnt, sx, sy = prep.sums(cap)
-                c = cnt[ui[:, 1], ui[:, 0]]
-                has = c >= 2
-                dist = np.full(len(ui), float(cap))
-                cx, cy = sx[ui[has, 1], ui[has, 0]] / c[has], sy[ui[has, 1], ui[has, 0]] / c[has]
-                dist[has] = np.minimum(np.hypot(cx - uv[ok][has, 0], cy - uv[ok][has, 1]), cap)
-                hits += int((dist <= a.tol).sum())
-                tot += len(dist)
-                meds.append(float(np.mean(dist)))
-                per.append(f"{float(np.mean(dist <= a.tol)):.0%}/{np.mean(dist):.1f}")
-            if not tot:
-                continue
-            table.append((val, hits / tot, float(np.mean(meds)), per))
+            table.append((combo, *r))
         if not table:
             print("  보이는 줄이 없습니다")
             continue
         top = min(table, key=lambda r: (round(r[2], 2), -r[1]))
-        for val, frac, med, per in table:
-            print(f"  {val:7.3f}: {frac:.0%} / {med:.2f}px  " + " ".join(per) + ("  ← 가장 잘 맞음" if val == top[0] else ""))
-        best_vals[name] = top[0]
-        if abs(top[0] - getattr(spec, name)) > 1e-9:
-            print(f"  → {name}: {getattr(spec, name)} 보다 {top[0]} 이 칠한 라인에 더 잘 맞습니다")
+        shown = table if len(grp) == 1 else sorted(table, key=lambda r: (round(r[2], 2), -r[1]))[:12]
+        if len(grp) > 1:
+            print(f"  (조합 {len(table)}개 중 평균 거리 작은 {len(shown)}개)")
+        for combo, frac, med, per in shown:
+            print("  " + " ".join(f"{v:7.3f}" for v in combo) + f": {frac:.0%} / {med:.2f}px  " + " ".join(per)
+                  + ("  ← 가장 잘 맞음" if combo == top[0] else ""))
+        for n, v in zip(names, top[0]):
+            best_vals[n] = v
+            if abs(v - getattr(spec, n)) > 1e-9:
+                print(f"  → {n}: {getattr(spec, n)} 보다 {v} 이 칠한 라인에 더 잘 맞습니다")
     if a.out:
         d = json.loads(Path(a.spec).read_text(encoding="utf-8")) if Path(a.spec).exists() else {"base": spec.name}
         d.update(best_vals)
@@ -1704,7 +1751,7 @@ def cmd_spec_fit(a):
             d2["refit_from"] = Path(c).name
             dst = od / Path(c).name
             dst.write_text(json.dumps(d2, ensure_ascii=False, indent=1), encoding="utf-8")
-            print(f"{vname}: 고친 규격으로 다시 맞춤 일치율 {s0:.3f} → {sn:.3f}, 크기 {scale:.2f}배, "
+            print(f"{vname}: 고친 규격으로 다시 맞춤 일치율 {s0:.3f} → {sn:.3f}, 크기 x {scale[0]:.2f}·y {scale[1]:.2f}배, "
                   f"코트 {HG.court_shift_m(H, Hn, img.shape, spec):.2f}m 옮겨짐 → {dst}")
 
 
@@ -2623,6 +2670,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--refine", action="store_true", help="값마다 H 를 그 규격으로 다시 맞춘 뒤 잼")
     q.add_argument("--keep-h", action="store_true", help="3점 줄 값도 캘리브레이션 H 그대로 잼 (기본은 3점 줄 빼고 다시 맞춘 H)")
     q.add_argument("--calib-out", default=None, help="고친 규격으로 캘리브레이션 H 를 다시 맞춰 이 폴더에 같은 이름으로 저장")
+    q.add_argument("--joint", action="store_true",
+                   help="--param 들을 따로가 아니라 모든 조합으로 함께 잼 (예: 3점 반지름 × 림 위치 — 아크 가운데가 림이 아닐 수 있음)")
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
     q.add_argument("--out", default=None, help="가장 잘 맞는 값으로 고친 규격 JSON")

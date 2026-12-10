@@ -825,6 +825,7 @@ def test_spec_fit_finds_painted_three_radius(tmp_path, capsys):
 def _half_court_scene(painted, seed=0):
     """왼쪽 반코트를 옆에서 본 화면 (먼 사이드라인 위, 가까운 사이드라인 아래 끝). painted: 바닥에 칠한 라인 규격."""
     top, T = HG.render_topdown(FIBA, px_per_m=40)
+    top[:] = (70, 140, 200)  # render_topdown 이 그린 FIBA 라인은 지우고 painted 만 칠한다
     rng = np.random.default_rng(seed)
     tex = cv2.GaussianBlur(rng.integers(0, 60, top.shape[:2], dtype=np.uint8), (5, 5), 0)
     top = cv2.add(top, cv2.merge([tex, tex, tex]))
@@ -919,3 +920,29 @@ def test_pre_motion_separates_still_free_throw_from_live_play(tmp_path):
     still = cli._pre_motion(Video(str(tmp_path / "still.avi")), 3.0)
     pan = cli._pre_motion(Video(str(tmp_path / "pan.avi")), 3.0)
     assert still < 1.0 and pan > 5.0, (still, pan)
+
+
+def test_spec_fit_joint_finds_arc_center_and_radius(tmp_path, capsys):
+    """아크 꼭대기가 규격보다 멀면 반지름이 큰 건지 아크 가운데(림 자리)가 먼 건지 따로 재서는 못 가른다 (실제 D201: 따로 재니
+    6.95m). --joint 는 3점 반지름 × 림 위치를 함께 재고, 노차지 반원(가운데 = 림 자리)도 림 위치 재기에 쓴다."""
+    import dataclasses
+
+    painted = dataclasses.replace(FIBA, rim_from_baseline=1.775, ft_circles=2.0, no_charge=1.0)
+    frame, Htrue = _half_court_scene(painted)
+    video = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+    for _ in range(10):
+        w.write(frame)
+    w.release()
+    calib = tmp_path / "anchor.json"
+    calib.write_text(json.dumps({"t_sec": 0.5, "H_court_to_image": Htrue.tolist()}))
+    spec = tmp_path / "gym.json"
+    spec.write_text(json.dumps({"base": "FIBA", "three_radius": 7.15, "ft_circles": 2, "no_charge": 1,
+                                "hidden": [[14.0, 0.0, 29.0, 15.0]]}))
+    out = tmp_path / "gym2.json"
+    cli.main(["spec-fit", "--video", str(video), "--calib", str(calib), "--spec", str(spec), "--no-graphics-mask", "--joint",
+              "--param", "three_radius=6.65:7.25:0.1", "--param", "rim_from_baseline=1.475:1.875:0.1", "--out", str(out)])
+    txt = capsys.readouterr().out
+    d = json.loads(out.read_text())
+    assert abs(d["three_radius"] - 6.75) < 1e-6 and abs(d["rim_from_baseline"] - 1.775) < 1e-6, txt
+    assert "줄별 px 후" in txt and "노차지" in txt and "자유투 원" in txt

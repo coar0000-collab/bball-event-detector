@@ -34,9 +34,14 @@ class CourtSpec:
     # 이 체육관 중계 카메라에서 늘 안 보이는 코트 자리 (x0, y0, x1, y1) 직사각형들. 라인 정합 점수·줄 검사에서 뺀다.
     # 예: 화면 아래 끝에 걸리는 가까운 사이드라인 (gtt hidden-lines 가 캘리브레이션 화면에서 찾는다)
     hidden: tuple = ()
-    # 1 이면 자유투 반원(키 바깥쪽 절반, 반지름 ft_circle_radius)도 라인 정합에 쓴다. 3점 아크와 따로 코트 길이 방향 크기를
-    # 잡아 준다 (실제 D201: 7.15m 아크에 맞춘 H 는 자유투 원까지 5~15% 늘어나 있었다). 반원이 안 칠해진 코트도 있어 기본은 0.
+    # 1 이면 자유투 반원(키 바깥쪽 절반, 반지름 ft_circle_radius)도 라인 정합에 쓴다. 2 면 키 안쪽 절반까지 원 전체 (실제 D201
+    # 연세대: 원 전체가 크림색으로 칠해짐). 3점 아크와 따로 코트 길이 방향 크기를 잡아 준다 (D201: 7.15m 아크에 맞춘 H 는
+    # 자유투 원까지 5~15% 늘어나 있었다). 반원이 안 칠해진 코트도 있어 기본은 0.
     ft_circles: float = 0.0
+    # 1 이면 노차지 반원(림 바로 아래 점에서 반지름 no_charge_radius, 코트 쪽 절반)도 라인 정합에 쓴다. 원의 가운데가 림 자리라
+    # spec-fit 이 림 위치(rim_from_baseline)를 잴 때 3점 아크와 함께 쓴다. 안 칠해진 코트도 있어 기본은 0.
+    no_charge: float = 0.0
+    no_charge_radius: float = 1.25
     # 라인 정합·줄 검사에서 뺄 줄 이름 (court_polylines 의 이름, 예 ("L_three", "R_three")). spec-fit 이 잴 줄을 빼고 H 를
     # 맞출 때 쓴다 (잴 줄로 H 를 맞추면 그 줄의 틀린 규격에 H 가 따라가 늘 그 값이 맞아 보인다).
     skip: tuple = ()
@@ -280,8 +285,14 @@ def court_polylines(spec: CourtSpec = FIBA, arc_steps: int = 48) -> dict[str, li
         lines[f"{side}_three"] = three
         if spec.ft_circles:
             r = spec.ft_circle_radius
+            t1 = 1.5 * math.pi if spec.ft_circles >= 2 else 0.5 * math.pi  # 2: 원 전체 (키 안쪽 절반 포함)
+            n = max(8, arc_steps // 2) * (2 if spec.ft_circles >= 2 else 1) + 1
             lines[f"{side}_ftc"] = [(fx(spec.key_length + r * math.cos(t)), m + r * math.sin(t))
-                                    for t in np.linspace(-math.pi / 2, math.pi / 2, max(8, arc_steps // 2) + 1)]
+                                    for t in np.linspace(-math.pi / 2, t1, n)]
+        if spec.no_charge:
+            r = spec.no_charge_radius + spec.line_width / 2  # 반지름은 라인 안쪽 가장자리까지 (FIBA) → 라인 가운데
+            lines[f"{side}_nc"] = [(fx(rimx + r * math.cos(t)), m + r * math.sin(t))
+                                   for t in np.linspace(-math.pi / 2, math.pi / 2, max(8, arc_steps // 3) + 1)]
     for k in spec.skip:
         lines.pop(k, None)
     return lines
