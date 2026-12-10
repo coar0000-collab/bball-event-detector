@@ -1164,8 +1164,9 @@ def _multi_view(look, v, t: float, frame: np.ndarray, spec, uv, mask, orb, match
 
 
 def _judge(look, v, t: float, u_raw: float, v_raw: float, spec, side=None, window: float = 8.0, max_cam_px: float = 0.0,
-           off_court_m: float = 1.0, one_way_m_per_s: float = 0.15, one_way_s: float = 3.0):
-    """원본 화면 발 위치 하나를 판정 (shot·rejudge 공용). 반환: (ShotCall 또는 None, H 정보, 편 화면 좌표)."""
+           off_court_m: float = 1.0, one_way_m_per_s: float = 0.15, one_way_s: float = 3.0, foot: str = "mid"):
+    """원본 화면 발 위치 하나를 판정 (shot·rejudge 공용). 반환: (ShotCall 또는 None, H 정보, 편 화면 좌표).
+    foot: "mid" = 두 발 가운데를 찍음 / "toe" = 라인 쪽 발끝을 찍음."""
     u, vv = look.to_canvas(u_raw, v_raw)
     if v is not None:
         H, info = _court_at_shot(look, v, t, spec, uv=(u, vv), window=window, max_cam_px=max_cam_px,
@@ -1176,7 +1177,7 @@ def _judge(look, v, t: float, u_raw: float, v_raw: float, spec, side=None, windo
     if H is None:
         return None, info, (u, vv)
     frame = look.undistort(v.frame_at(t)) if v is not None else None
-    call = HG.classify_click(H, u, vv, spec, side=side, frame=frame, ignore=look.ignore)
+    call = HG.classify_click(H, u, vv, spec, side=side, frame=frame, ignore=look.ignore, foot=foot)
     src = str(info.get("h_source", ""))
     extra = 0.0
     if info.get("h_agree_m") not in ("", None) and src in ("two-way", "multi-view"):
@@ -1946,7 +1947,7 @@ def cmd_shot(a):
     look = _lookup(a, v)
     t = a.t or 0.0
     call, info, (u, vv) = _judge(look, v, t, a.u, a.v, spec, side=a.side, window=a.window, max_cam_px=a.max_cam_px,
-                                 off_court_m=a.off_court_m, one_way_s=a.one_way_s)
+                                 off_court_m=a.off_court_m, one_way_s=a.one_way_s, foot=a.foot)
     if call is None:
         sys.exit("코트 변환이 없습니다 (" + json.dumps(info, ensure_ascii=False) + ")")
     out = call.as_dict()
@@ -1975,8 +1976,9 @@ def cmd_rejudge(a):
             out.append(r2)
             continue
         side = r.get("side") if r.get("side") in ("left", "right") else a.side
+        foot = r.get("foot_point") if r.get("foot_point") in ("mid", "toe") else "mid"
         call, info, _ = _judge(look, v, t, u, vv, spec, side=side, window=a.window, max_cam_px=a.max_cam_px,
-                               off_court_m=a.off_court_m, one_way_s=a.one_way_s)
+                               off_court_m=a.off_court_m, one_way_s=a.one_way_s, foot=foot)
         is_ft = str(r.get("zone", "")).upper() == "FT"
         for k in _CALL_KEYS + ("court_points", "h_source", "h_gap_s", "h_agree_m", "h_votes", "h_cam_px", "h_reject"):
             r2.pop(k, None)  # 예전 판정 값이 남지 않게 (좌표 없음이면 빈칸)
@@ -2496,6 +2498,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--calib")
     q.add_argument("--track")
     q.add_argument("--side", choices=["left", "right"], default=None, help="공격 방향 림. 모르면 가까운 림")
+    q.add_argument("--foot", choices=["mid", "toe"], default="mid", help="찍은 점: mid = 두 발 가운데, toe = 라인 쪽 발끝")
     q.add_argument("--spec", default="FIBA", help=SPEC_HELP)
     q.add_argument("--window", type=float, default=8.0, help="그 프레임 좌표가 없을 때 앞뒤 몇 초 안의 정상 화면에서 이어 올지")
     q.add_argument("--max-cam-px", type=float, default=0.0, help="rejudge 와 같음 (0 = 끔)")

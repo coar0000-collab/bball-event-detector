@@ -786,6 +786,10 @@ def test_calib_points_fits_view_from_clicked_landmarks(tmp_path, capsys):
     cli.main(["shot", "--calib", str(tmp_path / "c.json"), "--u", str(u), "--v", str(v), "--side", "left"])
     res = json.loads(capsys.readouterr().out)
     assert res["points"] == 3 and abs(res["margin_m"] - 0.35) < 0.1, res
+    # 같은 점을 발끝으로 찍었다고 하면 신발 길이 가정(0.14m)을 빼지 않는다
+    cli.main(["shot", "--calib", str(tmp_path / "c.json"), "--u", str(u), "--v", str(v), "--side", "left", "--foot", "toe"])
+    res2 = json.loads(capsys.readouterr().out)
+    assert abs(res2["margin_m"] - res["margin_m"] - FIBA.foot_reach) < 0.02 and res2["foot_point"] == "toe", res2
     # 흰 선에 다시 맞춰도 찍은 점에서 벗어나지 않는다
     cli.main(args + ["--refine", "--k-min", "-0.20", "--k-max", "-0.08", "--k-step", "0.06"])
     d2 = json.loads((tmp_path / "c.json").read_text())
