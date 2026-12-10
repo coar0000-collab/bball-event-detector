@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class CourtSpec:
@@ -32,6 +34,12 @@ class CourtSpec:
     # 이 체육관 중계 카메라에서 늘 안 보이는 코트 자리 (x0, y0, x1, y1) 직사각형들. 라인 정합 점수·줄 검사에서 뺀다.
     # 예: 화면 아래 끝에 걸리는 가까운 사이드라인 (gtt hidden-lines 가 캘리브레이션 화면에서 찾는다)
     hidden: tuple = ()
+    # 1 이면 자유투 반원(키 바깥쪽 절반, 반지름 ft_circle_radius)도 라인 정합에 쓴다. 3점 아크와 따로 코트 길이 방향 크기를
+    # 잡아 준다 (실제 D201: 7.15m 아크에 맞춘 H 는 자유투 원까지 5~15% 늘어나 있었다). 반원이 안 칠해진 코트도 있어 기본은 0.
+    ft_circles: float = 0.0
+    # 라인 정합·줄 검사에서 뺄 줄 이름 (court_polylines 의 이름, 예 ("L_three", "R_three")). spec-fit 이 잴 줄을 빼고 H 를
+    # 맞출 때 쓴다 (잴 줄로 H 를 맞추면 그 줄의 틀린 규격에 H 가 따라가 늘 그 값이 맞아 보인다).
+    skip: tuple = ()
 
     @property
     def corner_offset(self) -> float:
@@ -270,6 +278,12 @@ def court_polylines(spec: CourtSpec = FIBA, arc_steps: int = 48) -> dict[str, li
             arc.append((fx(xa), ya))
         three = [(fx(0), m - c), (fx(ce), m - c)] + arc + [(fx(ce), m + c), (fx(0), m + c)]
         lines[f"{side}_three"] = three
+        if spec.ft_circles:
+            r = spec.ft_circle_radius
+            lines[f"{side}_ftc"] = [(fx(spec.key_length + r * math.cos(t)), m + r * math.sin(t))
+                                    for t in np.linspace(-math.pi / 2, math.pi / 2, max(8, arc_steps // 2) + 1)]
+    for k in spec.skip:
+        lines.pop(k, None)
     return lines
 
 

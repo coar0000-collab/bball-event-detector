@@ -48,10 +48,12 @@ def _spec(name: str) -> C.CourtSpec:
     if bad:
         sys.exit(f"{name}: 모르는 항목 {bad} (쓸 수 있는 것: {sorted(fields)})")
     d.setdefault("name", p.stem)
+    skip = tuple(str(x) for x in d.pop("skip", []) or [])
     hidden = tuple(tuple(float(x) for x in r) for r in d.pop("hidden", []) or [])
     if any(len(r) != 4 for r in hidden):
         sys.exit(f"{name}: hidden 은 [x0, y0, x1, y1] 목록이어야 합니다")
-    return dataclasses.replace(base, hidden=hidden, **{k: (v if k == "name" else float(v)) for k, v in d.items()})
+    return dataclasses.replace(base, hidden=hidden, skip=skip,
+                               **{k: (v if k == "name" else float(v)) for k, v in d.items()})
 
 
 def _write_csv(path: str, rows: list[dict]) -> None:
@@ -1523,6 +1525,7 @@ def _near_offsets(near_s: float, step: float) -> list[float]:
     return out
 
 
+_SPEC_FREE = {"three_radius", "three_corner_from_sideline", "rim_from_baseline"}  # 3점 줄을 빼고 H 를 다시 맞춘 뒤 잴 값
 _SPEC_PARAM_ELEMENTS = {  # 규격 값 → 그 값이 위치를 정하는 줄 (_line_elements 이름 끝)
     "three_radius": ("_arc",),
     "three_corner_from_sideline": ("_corner_a", "_corner_b", "_arc"),
@@ -1532,14 +1535,33 @@ _SPEC_PARAM_ELEMENTS = {  # 규격 값 → 그 값이 위치를 정하는 줄 (_
 }
 
 
+def _rim_rescale(img, H, spec, prep):
+    """화면에 보이는 골대의 림을 중심으로 코트 크기를 바꿔 가며 다시 맞춘 H (HG.rescale_refit). 골대가 둘 다/하나도 안 보이면
+    두 림 다 해 보고 일치율이 높은 쪽. (H, 일치율, 크기 배율)"""
+    side = _basket_side(H, img.shape, spec)
+    best = None
+    for sd in ((side,) if side else ("left", "right")):
+        r = HG.rescale_refit(img, H, spec, spec.rim(sd), prep=prep)
+        if best is None or r[1] > best[1]:
+            best = r
+    return best
+
+
 def cmd_spec_fit(a):
     """캘리브레이션 화면들에서 칠해진 라인에 가장 잘 맞는 규격 값(3점 아크 반지름 등)을 잰다.
 
     체육관마다 칠한 라인이 규격 JSON 과 다를 수 있다 (실제 KBA D201 연세대: 규격 JSON 은 3점 7.15m 였는데 칠한 아크는 6.75m —
     라인 근처 3점 4개가 2점으로 나왔다). 값마다 그 값이 정하는 줄(아크·코너 직선·키 변·자유투 라인)만 캘리브레이션 H 로
     화면에 그려, 흰 선 가운데(점 주변 ±--cap-px 안 흰 픽셀 무게중심)까지 평균 거리가 가장 작은 값을 고른다. --refine 이면 값마다 H 를 그 규격으로 다시 맞춘
-    뒤 잰다 (기본은 H 그대로 — 다시 맞추면 틀린 값에 H 가 조금씩 따라가 차이가 줄어든다).
-    --out 을 주면 가장 잘 맞는 값으로 고친 규격 JSON 을 쓴다 (hidden 은 옛 값 기준이므로 hidden-lines 로 다시 찾을 것)."""
+    뒤 잰다. 3점 줄 값(반지름·코너 거리·림 위치)은 기본으로 H 를 3점 줄을 뺀 나머지 줄(키·자유투 라인·베이스라인·사이드라인,
+    규격의 ft_circles 면 자유투 반원)로 다시 맞춘 뒤 잰다 — 캘리브레이션 H 가 틀린 아크 규격으로 맞춰져 있으면 H 가 그 아크에
+    맞게 늘어나 있어서, 그 H 로 재면 늘 그 값이 맞아 보인다 (실제 D201: 7.15m 로 맞춘 앵커 H 10개 중 8개가 7.15 를 가리킴,
+    자유투 원은 1.9~2.07m 로 늘어나 있었다). 그렇게 늘어난 H 는 3점 줄을 빼고 그냥 다시 맞추면 키·자유투 라인이 정합 창 밖이라
+    제자리에 멈추므로, 보이는 골대의 림을 중심으로 크기를 0.90~1.10배 바꿔 가며 출발해 가장 잘 맞는 것을 쓴다 (HG.rescale_refit).
+    --keep-h 면 H 그대로.
+    --out 을 주면 가장 잘 맞는 값으로 고친 규격 JSON 을 쓴다 (hidden 은 옛 값 기준이므로 hidden-lines 로 다시 찾을 것).
+    --calib-out 폴더를 주면 캘리브레이션 H 를 고친 규격으로 (같은 크기 찾기로) 다시 맞춰 같은 파일 이름으로 쓴다 — 옛 규격으로
+    맞춘 앵커를 frame-fit·judge-shots 에 그대로 쓰지 말 것."""
     from .lens import Lens, canvas_ignore
 
     spec = _spec(a.spec)
@@ -1556,7 +1578,7 @@ def cmd_spec_fit(a):
         if name not in _SPEC_PARAM_ELEMENTS:
             sys.exit(f"--param {name}: 쓸 수 있는 것 {sorted(_SPEC_PARAM_ELEMENTS)}")
         params.append((name, [round(float(x), 4) for x in np.arange(lo, hi + 1e-9, step)]))
-    views = []
+    views, metas = [], []
     for c in a.calib:
         H, d = _load_calib(c)
         if d.get("t_sec") is None:
@@ -1571,10 +1593,22 @@ def cmd_spec_fit(a):
         img = la.undistort(raw) if la is not None else raw
         ign = canvas_ignore(la, graphics_raw) if la is not None else graphics_raw
         views.append((Path(c).stem, img, H, HG.LinePrep(img, ign)))
+        metas.append((c, d, la))
     best_vals = {}
     cap = int(a.cap_px)
+    free_views = None
+    if not a.keep_h and not a.refine and any(n in _SPEC_FREE for n, _ in params):
+        sk = dataclasses.replace(spec, skip=tuple(spec.skip) + ("L_three", "R_three"))
+        free_views = []
+        for vname, img, H, prep in views:
+            s0 = HG.refine_homography(img, H, sk, iterations=0, prep=prep)[1]
+            Hf, sf, scale = _rim_rescale(img, H, sk, prep)
+            free_views.append((vname, img, Hf, prep))
+            print(f"{vname}: 3점 줄을 빼고 H 다시 맞춤 (나머지 줄 일치율 {s0:.3f} → {sf:.3f}, 림 중심 크기 {scale:.2f}배에서 출발, "
+                  f"코트 {HG.court_shift_m(H, Hf, img.shape, spec):.2f}m 옮겨짐)")
     for name, vals in params:
         ends = _SPEC_PARAM_ELEMENTS[name]
+        use_views = free_views if (free_views is not None and name in _SPEC_FREE) else views
         print(f"[{name}] 지금 값 {getattr(spec, name)}  (값: 흰 선 가운데 {a.tol:g}px 안 비율 / 평균 거리 px, 화면별)")
         table = []
         for val in vals:
@@ -1586,7 +1620,7 @@ def cmd_spec_fit(a):
                 continue
             hits = tot = 0
             meds, per = [], []
-            for vname, img, H, prep in views:
+            for vname, img, H, prep in use_views:
                 Hv = HG.refine_best(img, H, sv, rounds=4, prep=prep)[0] if a.refine else H
                 pts = np.concatenate([p for k, p in HG._line_elements(dataclasses.replace(sv, hidden=())) if k.endswith(ends)])
                 uv = HG.project(Hv, pts)
@@ -1625,6 +1659,30 @@ def cmd_spec_fit(a):
         d["name"] = Path(a.out).stem
         Path(a.out).write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"저장: {a.out} {best_vals}" + (" (hidden 은 옛 값 기준 — hidden-lines 로 다시 찾으세요)" if d.get("hidden") else ""))
+    if a.calib_out:
+        # 고친 규격으로 캘리브레이션 H 를 다시 맞춘다. 옛 규격으로 맞춘 H 는 틀린 줄에 맞게 늘어나 있어서 그냥 다시 맞추면 그
+        # 자리에 멈춘다 (합성 실험: 7.15m 로 맞춘 앵커를 6.75m 규격으로 다시 맞춰도 0.30m 어긋난 채) → 림 중심 크기 찾기부터.
+        new = dataclasses.replace(spec, **best_vals)
+        od = Path(a.calib_out)
+        od.mkdir(parents=True, exist_ok=True)
+        fv = {v[0]: v[2] for v in free_views} if free_views is not None else {}
+        for (vname, img, H, prep), (c, d, la) in zip(views, metas):
+            s0 = HG.refine_homography(img, H, new, iterations=0, prep=prep)[1]
+            Hn, sn, scale = _rim_rescale(img, fv.get(vname, H), new, prep)
+            sup = HG.line_support(prep.dist, Hn, new, ignore=prep.ignore)
+            d2 = dict(d)
+            d2["H_court_to_image"] = Hn.tolist()
+            if la is not None:
+                d2["lens"] = la.as_dict()
+            d2["spec"] = Path(a.out).stem if a.out else new.name
+            d2["made_by"] = "spec-fit"
+            d2["line_score"] = round(float(sn), 4)
+            d2["support"] = list(map(int, sup))
+            d2["refit_from"] = Path(c).name
+            dst = od / Path(c).name
+            dst.write_text(json.dumps(d2, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"{vname}: 고친 규격으로 다시 맞춤 일치율 {s0:.3f} → {sn:.3f}, 크기 {scale:.2f}배, "
+                  f"코트 {HG.court_shift_m(H, Hn, img.shape, spec):.2f}m 옮겨짐 → {dst}")
 
 
 def _parse_pt(s: str, lm: dict) -> tuple[str, tuple[float, float], tuple[float, float]]:
@@ -2518,6 +2576,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--tol", type=float, default=2.0, help="흰 선 가운데 이 px 안이면 맞음 (비율 표시용)")
     q.add_argument("--cap-px", type=float, default=10.0, help="흰 선 가운데를 찾는 창 (이보다 멀면 이 값)")
     q.add_argument("--refine", action="store_true", help="값마다 H 를 그 규격으로 다시 맞춘 뒤 잼")
+    q.add_argument("--keep-h", action="store_true", help="3점 줄 값도 캘리브레이션 H 그대로 잼 (기본은 3점 줄 빼고 다시 맞춘 H)")
+    q.add_argument("--calib-out", default=None, help="고친 규격으로 캘리브레이션 H 를 다시 맞춰 이 폴더에 같은 이름으로 저장")
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
     q.add_argument("--out", default=None, help="가장 잘 맞는 값으로 고친 규격 JSON")

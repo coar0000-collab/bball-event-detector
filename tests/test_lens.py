@@ -6,13 +6,13 @@ from gtt.court import FIBA
 from gtt.lens import Lens, LensVideo, convert_h, fit_k1, fit_on_canvas
 
 
-def distorted_scene(k1, shift=(0.0, 0.0), seed=0, thick=3):
-    """렌즈가 휜(배럴) 중계 화면과, 휨을 편 화면(canvas)에서의 정답 H."""
+def distorted_scene(k1, shift=(0.0, 0.0), seed=0, thick=3, spec=FIBA):
+    """렌즈가 휜(배럴) 중계 화면과, 휨을 편 화면(canvas)에서의 정답 H. spec: 바닥에 칠한 라인 규격."""
     top, T = HG.render_topdown(FIBA, px_per_m=40)
     rng = np.random.default_rng(seed)
     tex = cv2.GaussianBlur(rng.integers(0, 60, top.shape[:2], dtype=np.uint8), (5, 5), 0)
     top = cv2.add(top, cv2.merge([tex, tex, tex]))
-    HG.draw_court(top, T, FIBA, (255, 255, 255), thick)
+    HG.draw_court(top, T, spec, (255, 255, 255), thick)
     h, w = top.shape[:2]
     src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
     from test_homography import _DST0, pan_h

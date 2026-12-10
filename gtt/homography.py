@@ -513,17 +513,25 @@ def _line_elements(spec: CourtSpec = FIBA) -> list[tuple[str, np.ndarray]]:
     """코트 라인을 한 줄씩(베이스라인, 사이드라인, 키 세 변, 코너 직선, 아크 …) 나눈 것. 줄마다 맞았는지 따로 본다."""
     L, W = spec.length, spec.width
     m, kw, c, ce, kl = W / 2, spec.key_width / 2, spec.corner_offset, spec.corner_straight_end, spec.key_length
-    el = {"baseline_L": [(0, 0), (0, W)], "baseline_R": [(L, 0), (L, W)], "side_far": [(0, 0), (L, 0)],
-          "side_near": [(0, W), (L, W)], "halfcourt": [(L / 2, 0), (L / 2, W)]}
     polys = court_polylines(spec)
+    el = {}
+    if "boundary" in polys:
+        el.update({"baseline_L": [(0, 0), (0, W)], "baseline_R": [(L, 0), (L, W)], "side_far": [(0, 0), (L, 0)],
+                   "side_near": [(0, W), (L, W)]})
+    if "halfcourt" in polys:
+        el["halfcourt"] = [(L / 2, 0), (L / 2, W)]
     for sd in ("L", "R"):
         fx = (lambda x: x) if sd == "L" else (lambda x: L - x)
-        el[f"{sd}_key_a"] = [(fx(0), m - kw), (fx(kl), m - kw)]
-        el[f"{sd}_key_b"] = [(fx(0), m + kw), (fx(kl), m + kw)]
-        el[f"{sd}_ft"] = [(fx(kl), m - kw), (fx(kl), m + kw)]
-        el[f"{sd}_corner_a"] = [(fx(0), m - c), (fx(ce), m - c)]
-        el[f"{sd}_corner_b"] = [(fx(0), m + c), (fx(ce), m + c)]
-        el[f"{sd}_arc"] = polys[f"{sd}_three"][2:-2]
+        if f"{sd}_key" in polys:
+            el[f"{sd}_key_a"] = [(fx(0), m - kw), (fx(kl), m - kw)]
+            el[f"{sd}_key_b"] = [(fx(0), m + kw), (fx(kl), m + kw)]
+            el[f"{sd}_ft"] = [(fx(kl), m - kw), (fx(kl), m + kw)]
+        if f"{sd}_three" in polys:
+            el[f"{sd}_corner_a"] = [(fx(0), m - c), (fx(ce), m - c)]
+            el[f"{sd}_corner_b"] = [(fx(0), m + c), (fx(ce), m + c)]
+            el[f"{sd}_arc"] = polys[f"{sd}_three"][2:-2]
+        if f"{sd}_ftc" in polys:
+            el[f"{sd}_ftc"] = polys[f"{sd}_ftc"]
     out = []
     for k, v in el.items():
         pts = densify(v, 0.2)
@@ -890,6 +898,28 @@ def refine_best(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, ignore
         if w[1] > best[1]:
             best = w
     return best
+
+
+def rescale_refit(frame: np.ndarray, H: np.ndarray, spec: CourtSpec, center, scales=None, rounds: int = 4,
+                  prep: LinePrep | None = None):
+    """H 를 코트 점 center 를 중심으로 s 배 늘인 H·S 에서 각각 흰 선에 다시 맞춰 가장 잘 맞는 것. (H, 일치율, s)
+
+    라인 정합은 창(12~24px) 안의 흰 선만 끌어당겨서, 코트 크기가 몇 % 틀린 H 는 키·자유투 라인이 창 밖이라 그대로 멈춘다
+    (실제 KBA D201: 칠한 6.75m 아크를 7.15m 규격으로 맞춘 앵커 — 아크만 맞고 자유투 원은 1.9~2.07m 로 늘어나 있었다.
+    3점 줄을 빼고 다시 맞춰도 0.01m 밖에 안 움직였다). 림을 중심으로 크기를 바꿔 가며 출발해 그 자리에서 빠져나온다.
+    일치율(±4px 안 비율)이 거의 같은 후보들(차이 0.005 안)은 라인 가운데까지 평균 거리(line_residual)가 작은 쪽."""
+    prep = prep if prep is not None else LinePrep(frame)
+    scales = np.round(np.arange(0.90, 1.1001, 0.01), 4) if scales is None else scales
+    cx, cy = center
+    res = []
+    for s in scales:
+        S = np.array([[s, 0, cx * (1 - s)], [0, s, cy * (1 - s)], [0, 0, 1.0]])
+        Hs, sc, _ = refine_best(frame, H @ S, spec, rounds=rounds, prep=prep)
+        res.append((sc, float(s), Hs))
+    top = max(r[0] for r in res)
+    near = [r for r in res if r[0] >= top - 0.005]
+    sc, s, Hb = min(near, key=lambda r: (line_residual(frame, r[2], spec, prep=prep)[0], abs(r[1] - 1.0)))
+    return Hb, sc, s
 
 
 def _visible(uv: np.ndarray, w: int, h: int, ignore: np.ndarray | None = None, border: int = 0) -> np.ndarray:

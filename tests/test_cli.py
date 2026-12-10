@@ -819,3 +819,54 @@ def test_spec_fit_finds_painted_three_radius(tmp_path, capsys):
     assert abs(d["three_radius"] - 6.75) < 1e-6 and abs(d["key_width"] - 4.9) < 1e-6, txt
     assert d["hidden"] == [[13.0, 0.0, 15.0, 1.0]] and d["base"] == "FIBA" and "hidden-lines" in txt
     assert cli._spec(str(out)).three_radius == 6.75
+
+
+def _half_court_scene(painted, seed=0):
+    """왼쪽 반코트를 옆에서 본 화면 (먼 사이드라인 위, 가까운 사이드라인 아래 끝). painted: 바닥에 칠한 라인 규격."""
+    top, T = HG.render_topdown(FIBA, px_per_m=40)
+    rng = np.random.default_rng(seed)
+    tex = cv2.GaussianBlur(rng.integers(0, 60, top.shape[:2], dtype=np.uint8), (5, 5), 0)
+    top = cv2.add(top, cv2.merge([tex, tex, tex]))
+    HG.draw_court(top, T, painted, (255, 255, 255), 3)
+    Hc = cv2.getPerspectiveTransform(np.float32([[0, 0], [14, 0], [14, 15], [0, 15]]),
+                                     np.float32([[120, 180], [1200, 160], [1380, 760], [-60, 740]])).astype(float)
+    return cv2.warpPerspective(top, Hc @ np.linalg.inv(T), (1280, 720), borderValue=(40, 40, 40)), Hc
+
+
+def test_spec_fit_not_fooled_by_anchor_fitted_with_wrong_arc(tmp_path, capsys):
+    """실제 KBA D201: 칠한 아크는 6.75m 인데 앵커 H 를 7.15m 규격으로 맞춰서 H 가 아크에 맞게 늘어나 있었고(자유투 원 1.9~2.07m),
+    그 H 로 재니 spec-fit 이 7.15 를 골랐다. 3점 줄을 빼고 림 중심 크기 찾기로 다시 맞춘 H 로 재면 6.75 를 고르고,
+    --calib-out 은 앵커를 정답 자리로 다시 맞춘다 (그냥 다시 맞추면 0.3m 어긋난 채 멈춘다)."""
+    import dataclasses
+
+    painted = dataclasses.replace(FIBA, ft_circles=1.0)
+    frame, Htrue = _half_court_scene(painted)
+    wrong = dataclasses.replace(FIBA, three_radius=7.15, hidden=((14.0, 0.0, 29.0, 15.0),))
+    s, (rx, ry) = 6.75 / 7.15, FIBA.rim("left")
+    S = np.array([[s, 0, rx * (1 - s)], [0, s, ry * (1 - s)], [0, 0, 1]])
+    prep = HG.LinePrep(frame)
+    Ha = HG.refine_best(frame, Htrue @ S, wrong, rounds=6, prep=prep)[0]  # 7.15m 규격으로 맞춘 앵커
+    assert HG.court_shift_m(Htrue, Ha, frame.shape, FIBA) > 0.2
+    plain = HG.refine_best(frame, Ha, dataclasses.replace(wrong, three_radius=6.75), rounds=6, prep=prep)[0]
+    assert HG.court_shift_m(Htrue, plain, frame.shape, FIBA) > 0.2  # 고친 규격으로 그냥 다시 맞추면 제자리
+
+    video = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+    for _ in range(10):
+        w.write(frame)
+    w.release()
+    calib = tmp_path / "anchor.json"
+    calib.write_text(json.dumps({"spec": "gym", "t_sec": 0.5, "H_court_to_image": Ha.tolist()}))
+    spec = tmp_path / "gym.json"
+    spec.write_text(json.dumps({"base": "FIBA", "three_radius": 7.15, "ft_circles": 1, "hidden": [[14.0, 0.0, 29.0, 15.0]]}))
+    args = ["spec-fit", "--video", str(video), "--calib", str(calib), "--spec", str(spec), "--no-graphics-mask",
+            "--param", "three_radius=6.65:7.25:0.1"]
+    cli.main(args + ["--keep-h", "--out", str(tmp_path / "keep.json")])
+    assert json.loads((tmp_path / "keep.json").read_text())["three_radius"] > 6.95  # 늘어난 H 로 재면 옛 값 쪽 (순환)
+    out, cdir = tmp_path / "gym2.json", tmp_path / "refit"
+    cli.main(args + ["--out", str(out), "--calib-out", str(cdir)])
+    txt = capsys.readouterr().out
+    assert abs(json.loads(out.read_text())["three_radius"] - 6.75) < 1e-6, txt
+    d = json.loads((cdir / "anchor.json").read_text())
+    assert d["made_by"] == "spec-fit" and d["spec"] == "gym2" and d["t_sec"] == 0.5
+    assert HG.court_shift_m(Htrue, np.array(d["H_court_to_image"]), frame.shape, FIBA) < 0.05, txt
