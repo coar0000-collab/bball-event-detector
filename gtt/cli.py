@@ -1806,6 +1806,25 @@ def cmd_calib_points(a):
     print(f"저장: {a.out} (k1 {best['k']:+.2f}, 찍은 점 오차 {best['err']:.1f}px, 일치율 {best['score']:.3f}), 그림 {image}")
 
 
+def _pre_motion(v, t: float, ignore=None, span: float = 2.0, step: float = 0.25, width: int = 320) -> float:
+    """슛 앞 span 초 동안 화면 움직임: step 초 간격, 가로 width px 로 줄인 흑백 화면끼리 평균 밝기 차(0~255)의 중앙값.
+    자유투는 카메라도 선수도 거의 멈춰 있어 낮고, 경기 중 슛은 카메라 팬·선수 움직임으로 높다 — 자유투 자리(ft_spot)와 함께
+    점수판 없이 자유투를 가르는 단서. 화면 전환(컷)이 한 번 끼어도 중앙값이라 덜 흔들린다. 방송 그래픽(ignore)은 뺀다."""
+    start = max(0.0, t - span)
+    prev, diffs, keep = None, [], None
+    for tt, f in v.iterate(step=step, start=start, end=max(start, t - step)):
+        h, w = f.shape[:2]
+        size = (width, max(1, int(round(h * width / w))))
+        g = cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), size, interpolation=cv2.INTER_AREA).astype(np.float32)
+        if keep is None:
+            keep = (np.ones(g.shape, bool) if ignore is None
+                    else cv2.resize(ignore.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) == 0)
+        if prev is not None:
+            diffs.append(float(np.mean(np.abs(g - prev)[keep])))
+        prev = g
+    return float(np.median(diffs)) if diffs else float("nan")
+
+
 def cmd_judge_shots(a):
     """슛마다 그 화면에서 코트를 따로 맞춰(frame-fit) 판정한다. 추적 없이 슛 화면 하나만 쓴다.
 
@@ -1840,6 +1859,8 @@ def cmd_judge_shots(a):
     for i, r in enumerate(rows):
         key = _shot_key(r)
         if key and key in done:
+            if done[key].get("pre_motion", "") == "" and not a.no_motion:
+                done[key]["pre_motion"] = round(_pre_motion(raw_v, float(r["t_sec"]), graphics_raw), 2)
             out.append(done[key])
             continue
         r2 = dict(r)
@@ -1849,6 +1870,7 @@ def cmd_judge_shots(a):
         t, u, v = float(r["t_sec"]), float(r["u"]), float(r["v"])
         side = r.get("side") if r.get("side") in ("left", "right") else a.side
         foot = r.get("foot_point") if r.get("foot_point") in ("mid", "toe") else "mid"
+        r2["pre_motion"] = "" if a.no_motion else round(_pre_motion(raw_v, t, graphics_raw), 2)
         raw = raw_v.frame_at(t)
         t0 = time.time()
         best, info, members = ff.choose(raw, ff.candidates(raw, side=side))
@@ -2643,6 +2665,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--near-step", type=float, default=0.5)
     q.add_argument("--img-dir", default=None, help="슛마다 겹친 그림(발 자리 빨간 원)과 그 화면 캘리브레이션 JSON")
     q.add_argument("--redo", action="store_true", help="--out 에 이미 있는 슛도 다시")
+    q.add_argument("--no-motion", action="store_true", help="슛 앞 2초 화면 움직임(pre_motion, 자유투 단서)을 재지 않음")
     q.add_argument("--out", default="out/shots_judged.csv")
 
     q = add("hidden-lines", cmd_hidden_lines, "캘리브레이션 화면에서 늘 안 보이는 코트 라인 자리를 찾아 규격 JSON 의 hidden 으로 저장")

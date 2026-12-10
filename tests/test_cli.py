@@ -699,6 +699,7 @@ def test_judge_shots_judges_each_shot_on_its_own_frame_and_resumes(tmp_path, cap
     assert rows[0]["h_source"] == "frame-fit" and rows[0]["ff_votes"] == "2" and rows[0]["ff_split"] == "False", txt
     assert abs(float(rows[0]["ff_k1"]) - (-0.22)) < 0.035
     assert (tmp_path / "img" / "shot_1_50.jpg").exists() and (tmp_path / "img" / "shot_1_50.json").exists()
+    assert float(rows[0]["pre_motion"]) < 1.0  # 카메라가 멈춘 화면 (기준 화면→슛 화면 전환 한 번은 중앙값이 무시)
     # 다시 돌리면 끝난 슛은 다시 맞추지 않는다
     monkeypatch.setattr(cli._FrameFitter, "candidates", lambda self, raw, **kw: (_ for _ in ()).throw(AssertionError("refit")))
     cli.main(args)
@@ -904,3 +905,17 @@ def test_frame_fit_uses_anchor_from_another_video(tmp_path, capsys):
     bad.write_text(json.dumps({"t_sec": 0.0, "video": "nope.avi", "H_court_to_image": Ha.tolist()}))
     with pytest.raises(SystemExit):
         cli.main(["frame-fit", "--video", str(tmp_path / "game2.avi"), "--calib", str(bad), "--t", "0.5", "--no-graphics-mask"])
+
+
+def test_pre_motion_separates_still_free_throw_from_live_play(tmp_path):
+    """자유투는 카메라·선수가 멈춰 있고 경기 중 슛은 카메라가 따라 움직인다: 슛 앞 2초 화면 움직임(pre_motion)이 갈린다."""
+    rng = np.random.default_rng(0)
+    big = cv2.GaussianBlur(rng.integers(0, 255, (720, 1800, 3), dtype=np.uint8), (9, 9), 0)
+    for name, dx in (("still.avi", 0), ("pan.avi", 12)):
+        w = cv2.VideoWriter(str(tmp_path / name), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+        for i in range(40):
+            w.write(np.ascontiguousarray(big[:, i * dx:i * dx + 1280]))
+        w.release()
+    still = cli._pre_motion(Video(str(tmp_path / "still.avi")), 3.0)
+    pan = cli._pre_motion(Video(str(tmp_path / "pan.avi")), 3.0)
+    assert still < 1.0 and pan > 5.0, (still, pan)
