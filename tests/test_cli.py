@@ -794,3 +794,28 @@ def test_calib_points_fits_view_from_clicked_landmarks(tmp_path, capsys):
     cli.main(args + ["--refine", "--k-min", "-0.20", "--k-max", "-0.08", "--k-step", "0.06"])
     d2 = json.loads((tmp_path / "c.json").read_text())
     assert d2["point_err_px"] <= 6.0 and d2["line_score"] > 0.9, capsys.readouterr().out
+
+
+def test_spec_fit_finds_painted_three_radius(tmp_path, capsys):
+    """규격 JSON 의 3점 반지름이 칠한 아크와 다르면(실제 KBA D201: JSON 7.15m, 칠한 아크 6.75m) 캘리브레이션 화면에서 아크만
+    그려 흰 선과 맞춰 보고 칠한 값을 찾는다. --out 은 그 값으로 고친 규격 JSON."""
+    from test_lens import distorted_scene
+
+    raw, _, lens, Hc = distorted_scene(-0.12)  # FIBA 6.75m 로 칠한 코트
+    video = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+    for _ in range(10):
+        w.write(raw)
+    w.release()
+    calib = tmp_path / "c.json"
+    calib.write_text(json.dumps({"spec": "gym", "t_sec": 0.5, "H_court_to_image": Hc.tolist(), "lens": lens.as_dict()}))
+    spec = tmp_path / "gym.json"
+    spec.write_text(json.dumps({"base": "FIBA", "three_radius": 7.15, "hidden": [[13.0, 0.0, 15.0, 1.0]]}))
+    out = tmp_path / "gym2.json"
+    cli.main(["spec-fit", "--video", str(video), "--calib", str(calib), "--spec", str(spec), "--no-graphics-mask",
+              "--param", "three_radius=6.55:7.25:0.1", "--param", "key_width=4.7:5.1:0.2", "--out", str(out)])
+    txt = capsys.readouterr().out
+    d = json.loads(out.read_text())
+    assert abs(d["three_radius"] - 6.75) < 1e-6 and abs(d["key_width"] - 4.9) < 1e-6, txt
+    assert d["hidden"] == [[13.0, 0.0, 15.0, 1.0]] and d["base"] == "FIBA" and "hidden-lines" in txt
+    assert cli._spec(str(out)).three_radius == 6.75

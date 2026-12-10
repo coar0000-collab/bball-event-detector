@@ -1523,6 +1523,110 @@ def _near_offsets(near_s: float, step: float) -> list[float]:
     return out
 
 
+_SPEC_PARAM_ELEMENTS = {  # 규격 값 → 그 값이 위치를 정하는 줄 (_line_elements 이름 끝)
+    "three_radius": ("_arc",),
+    "three_corner_from_sideline": ("_corner_a", "_corner_b", "_arc"),
+    "rim_from_baseline": ("_arc",),
+    "key_width": ("_key_a", "_key_b"),
+    "key_length": ("_ft",),
+}
+
+
+def cmd_spec_fit(a):
+    """캘리브레이션 화면들에서 칠해진 라인에 가장 잘 맞는 규격 값(3점 아크 반지름 등)을 잰다.
+
+    체육관마다 칠한 라인이 규격 JSON 과 다를 수 있다 (실제 KBA D201 연세대: 규격 JSON 은 3점 7.15m 였는데 칠한 아크는 6.75m —
+    라인 근처 3점 4개가 2점으로 나왔다). 값마다 그 값이 정하는 줄(아크·코너 직선·키 변·자유투 라인)만 캘리브레이션 H 로
+    화면에 그려, 흰 선 가운데(점 주변 ±--cap-px 안 흰 픽셀 무게중심)까지 평균 거리가 가장 작은 값을 고른다. --refine 이면 값마다 H 를 그 규격으로 다시 맞춘
+    뒤 잰다 (기본은 H 그대로 — 다시 맞추면 틀린 값에 H 가 조금씩 따라가 차이가 줄어든다).
+    --out 을 주면 가장 잘 맞는 값으로 고친 규격 JSON 을 쓴다 (hidden 은 옛 값 기준이므로 hidden-lines 로 다시 찾을 것)."""
+    from .lens import Lens, canvas_ignore
+
+    spec = _spec(a.spec)
+    raw_v = Video(a.video)
+    graphics_raw = _graphics_raw(raw_v, 0.0, raw_v.duration or 600.0, a.graphics_box, auto=not a.no_graphics_mask)
+    base_lens = Lens.load(a.lens) if a.lens else None
+    params = []
+    for p in a.param:
+        try:
+            name, rng = p.split("=", 1)
+            lo, hi, step = (float(x) for x in rng.split(":"))
+        except ValueError:
+            sys.exit(f"--param 형식: 이름=시작:끝:간격 ({p})")
+        if name not in _SPEC_PARAM_ELEMENTS:
+            sys.exit(f"--param {name}: 쓸 수 있는 것 {sorted(_SPEC_PARAM_ELEMENTS)}")
+        params.append((name, [round(float(x), 4) for x in np.arange(lo, hi + 1e-9, step)]))
+    views = []
+    for c in a.calib:
+        H, d = _load_calib(c)
+        if d.get("t_sec") is None:
+            sys.exit(f"{c} 에 t_sec 가 없습니다")
+        raw = raw_v.frame_at(float(d["t_sec"]))
+        dl = d.get("lens") or {}
+        la = (Lens(float(dl["k1"]), int(dl["width"]), int(dl["height"]), int(dl.get("pad", -1)))
+              if dl and abs(float(dl.get("k1", 0.0))) > 1e-9 else None)
+        if la is None and base_lens is not None and not base_lens.is_identity:
+            H, _ = _calib_on_canvas(H, d, raw, base_lens, spec, canvas_ignore(base_lens, graphics_raw))
+            la = base_lens
+        img = la.undistort(raw) if la is not None else raw
+        ign = canvas_ignore(la, graphics_raw) if la is not None else graphics_raw
+        views.append((Path(c).stem, img, H, HG.LinePrep(img, ign)))
+    best_vals = {}
+    cap = int(a.cap_px)
+    for name, vals in params:
+        ends = _SPEC_PARAM_ELEMENTS[name]
+        print(f"[{name}] 지금 값 {getattr(spec, name)}  (값: 흰 선 가운데 {a.tol:g}px 안 비율 / 평균 거리 px, 화면별)")
+        table = []
+        for val in vals:
+            sv = dataclasses.replace(spec, **{name: val})
+            try:
+                HG._line_elements(dataclasses.replace(sv, hidden=()))
+            except ValueError:  # 예: 3점 반지름이 코너 직선까지 거리보다 짧음
+                print(f"  {val:7.3f}: 규격으로 그릴 수 없는 값 — 건너뜀")
+                continue
+            hits = tot = 0
+            meds, per = [], []
+            for vname, img, H, prep in views:
+                Hv = HG.refine_best(img, H, sv, rounds=4, prep=prep)[0] if a.refine else H
+                pts = np.concatenate([p for k, p in HG._line_elements(dataclasses.replace(sv, hidden=())) if k.endswith(ends)])
+                uv = HG.project(Hv, pts)
+                ok = HG._visible(uv, prep.w, prep.h, prep.ignore, border=2)
+                if ok.sum() < 10:
+                    per.append("-")
+                    continue
+                # 흰 선 가운데까지 거리: 점 주변 ±cap 안 흰 픽셀 무게중심까지 (선이 두꺼워도 가운데를 가른다, 없으면 cap)
+                ok &= HG._visible(uv, prep.w, prep.h, None, border=cap + 1)
+                ui = np.round(uv[ok]).astype(int)
+                cnt, sx, sy = prep.sums(cap)
+                c = cnt[ui[:, 1], ui[:, 0]]
+                has = c >= 2
+                dist = np.full(len(ui), float(cap))
+                cx, cy = sx[ui[has, 1], ui[has, 0]] / c[has], sy[ui[has, 1], ui[has, 0]] / c[has]
+                dist[has] = np.minimum(np.hypot(cx - uv[ok][has, 0], cy - uv[ok][has, 1]), cap)
+                hits += int((dist <= a.tol).sum())
+                tot += len(dist)
+                meds.append(float(np.mean(dist)))
+                per.append(f"{float(np.mean(dist <= a.tol)):.0%}/{np.mean(dist):.1f}")
+            if not tot:
+                continue
+            table.append((val, hits / tot, float(np.mean(meds)), per))
+        if not table:
+            print("  보이는 줄이 없습니다")
+            continue
+        top = min(table, key=lambda r: (round(r[2], 2), -r[1]))
+        for val, frac, med, per in table:
+            print(f"  {val:7.3f}: {frac:.0%} / {med:.2f}px  " + " ".join(per) + ("  ← 가장 잘 맞음" if val == top[0] else ""))
+        best_vals[name] = top[0]
+        if abs(top[0] - getattr(spec, name)) > 1e-9:
+            print(f"  → {name}: {getattr(spec, name)} 보다 {top[0]} 이 칠한 라인에 더 잘 맞습니다")
+    if a.out:
+        d = json.loads(Path(a.spec).read_text(encoding="utf-8")) if Path(a.spec).exists() else {"base": spec.name}
+        d.update(best_vals)
+        d["name"] = Path(a.out).stem
+        Path(a.out).write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"저장: {a.out} {best_vals}" + (" (hidden 은 옛 값 기준 — hidden-lines 로 다시 찾으세요)" if d.get("hidden") else ""))
+
+
 def _parse_pt(s: str, lm: dict) -> tuple[str, tuple[float, float], tuple[float, float]]:
     """'L_ft_bot=640,360' 또는 '5.8,5.05=640,360' (코트 x,y m = 원본 화면 u,v)."""
     if "=" not in s:
@@ -2403,6 +2507,20 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
     q.add_argument("--no-graphics-mask", action="store_true")
     q.add_argument("--out-dir", required=True)
+
+    q = add("spec-fit", cmd_spec_fit, "캘리브레이션 화면에서 칠한 라인에 가장 잘 맞는 규격 값(3점 반지름 등)을 잼")
+    q.add_argument("--video", required=True)
+    q.add_argument("--calib", action="append", required=True, help="t_sec 가 있는 캘리브레이션 JSON (여러 번)")
+    q.add_argument("--lens", default=None, help="캘리브레이션에 lens 가 없을 때 펼 렌즈 JSON")
+    q.add_argument("--spec", default="FIBA", help=SPEC_HELP)
+    q.add_argument("--param", action="append", required=True,
+                   help="이름=시작:끝:간격 (three_radius, three_corner_from_sideline, rim_from_baseline, key_width, key_length)")
+    q.add_argument("--tol", type=float, default=2.0, help="흰 선 가운데 이 px 안이면 맞음 (비율 표시용)")
+    q.add_argument("--cap-px", type=float, default=10.0, help="흰 선 가운데를 찾는 창 (이보다 멀면 이 값)")
+    q.add_argument("--refine", action="store_true", help="값마다 H 를 그 규격으로 다시 맞춘 뒤 잼")
+    q.add_argument("--graphics-box", action="append", default=None, help="방송 그래픽 자리 원본 화면 x,y,w,h 또는 JSON")
+    q.add_argument("--no-graphics-mask", action="store_true")
+    q.add_argument("--out", default=None, help="가장 잘 맞는 값으로 고친 규격 JSON")
 
     q = add("calib-points", cmd_calib_points, "랜드마크 화소 좌표(--pt)로 화면 하나의 코트 H 를 만듦 (창 없이, 주 카메라가 아닌 화면용)")
     q.add_argument("--video", required=True)
