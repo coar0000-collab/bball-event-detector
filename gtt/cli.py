@@ -337,6 +337,29 @@ def _load_calib(path: str) -> tuple[np.ndarray, dict]:
     return np.array(d["H_court_to_image"], dtype=np.float64), d
 
 
+_ANCHOR_VIDEOS: dict = {}
+
+
+def _anchor_frame(raw_v, d: dict, calib_path: str):
+    """캘리브레이션 JSON 의 화면 (t_sec). JSON 에 "video" 가 있으면 그 영상에서 읽는다 — 같은 체육관 다른 경기의 기준 화면을
+    쓸 때 (실제 KBA: 한 라운드 6경기가 같은 체육관·같은 주 카메라). 상대 경로는 JSON 파일 폴더 기준으로도 찾는다."""
+    src = d.get("video")
+    if not src:
+        return raw_v.frame_at(float(d["t_sec"]))
+    path = Path(src)
+    if not path.exists() and (Path(calib_path).parent / src).exists():
+        path = Path(calib_path).parent / src
+    if not path.exists():
+        sys.exit(f"{calib_path}: 기준 화면 영상 {src} 이 없습니다")
+    key = str(path.resolve())
+    if key not in _ANCHOR_VIDEOS:
+        _ANCHOR_VIDEOS[key] = Video(str(path))
+    v = _ANCHOR_VIDEOS[key]
+    if (v.width, v.height) != (raw_v.width, raw_v.height):
+        sys.exit(f"{calib_path}: 기준 화면 영상 크기 {v.width}x{v.height} ≠ 대상 영상 {raw_v.width}x{raw_v.height}")
+    return v.frame_at(float(d["t_sec"]))
+
+
 def _sample_frames(v, start: float, end: float, n: int = 12) -> list:
     """구간 전체에서 띄엄띄엄 n 장 (방송 그래픽 찾기용). 못 읽는 프레임은 건너뛴다."""
     out = []
@@ -425,7 +448,7 @@ def cmd_lens_fit(a):
         if d.get("t_sec") is None:
             print(f"경고: {c} 에 t_sec 가 없어 뺌", file=sys.stderr)
             continue
-        samples.append((v.frame_at(float(d["t_sec"])), H, f"{Path(c).name} ({float(d['t_sec']):.1f}s)"))
+        samples.append((_anchor_frame(v, d, c), H, f"{Path(c).name} ({float(d['t_sec']):.1f}s)"))
     if a.track:
         z = np.load(a.track, allow_pickle=False)
         ok = [i for i, (st, sc) in enumerate(zip(z["status"], z["line_score"]))
@@ -1289,7 +1312,7 @@ class _FrameFitter:
             dl = d.get("lens") or {}
             la = (Lens(float(dl["k1"]), int(dl["width"]), int(dl["height"]), int(dl.get("pad", -1)))
                   if dl and abs(float(dl.get("k1", 0.0))) > 1e-9 else None)
-            raw_a = raw_v.frame_at(float(d["t_sec"]))
+            raw_a = _anchor_frame(raw_v, d, c)
             if la is None and base_lens is not None and not base_lens.is_identity:
                 H, _ = _calib_on_canvas(H, d, raw_a, base_lens, spec, canvas_ignore(base_lens, graphics_raw))
                 la = base_lens
@@ -1583,7 +1606,7 @@ def cmd_spec_fit(a):
         H, d = _load_calib(c)
         if d.get("t_sec") is None:
             sys.exit(f"{c} 에 t_sec 가 없습니다")
-        raw = raw_v.frame_at(float(d["t_sec"]))
+        raw = _anchor_frame(raw_v, d, c)
         dl = d.get("lens") or {}
         la = (Lens(float(dl["k1"]), int(dl["width"]), int(dl["height"]), int(dl.get("pad", -1)))
               if dl and abs(float(dl.get("k1", 0.0))) > 1e-9 else None)
@@ -1950,7 +1973,7 @@ def cmd_hidden_lines(a):
         H, d = _load_calib(c)
         if d.get("t_sec") is None:
             sys.exit(f"{c} 에 t_sec(캘리브레이션한 화면 시각)가 없습니다")
-        raw = raw_v.frame_at(float(d["t_sec"]))
+        raw = _anchor_frame(raw_v, d, c)
         dl = d.get("lens") or {}
         own = None
         if dl and abs(float(dl.get("k1", 0.0))) > 1e-9:

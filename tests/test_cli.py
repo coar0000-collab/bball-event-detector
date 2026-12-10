@@ -870,3 +870,37 @@ def test_spec_fit_not_fooled_by_anchor_fitted_with_wrong_arc(tmp_path, capsys):
     d = json.loads((cdir / "anchor.json").read_text())
     assert d["made_by"] == "spec-fit" and d["spec"] == "gym2" and d["t_sec"] == 0.5
     assert HG.court_shift_m(Htrue, np.array(d["H_court_to_image"]), frame.shape, FIBA) < 0.05, txt
+
+
+def test_frame_fit_uses_anchor_from_another_video(tmp_path, capsys):
+    """같은 체육관 다른 경기(실제 KBA: 한 라운드 6경기가 같은 체육관·주 카메라)는 앞 경기의 기준 화면을 그대로 쓴다:
+    캘리브레이션 JSON 의 "video" (JSON 폴더 기준 상대 경로도 됨) 에서 기준 화면을 읽는다."""
+    from test_lens import distorted_scene
+
+    from gtt.lens import Lens
+
+    raw_a, _, lens_a, Ha = distorted_scene(-0.10, shift=(0.0, 0.0))
+    raw_b, _, lens_b, Hb = distorted_scene(-0.22, shift=(-90.0, 15.0))
+    for name, frames in (("game1.avi", [raw_a] * 10), ("game2.avi", [raw_b] * 10)):
+        w = cv2.VideoWriter(str(tmp_path / name), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
+        for f in frames:
+            w.write(f)
+        w.release()
+    calib = tmp_path / "anchor.json"
+    calib.write_text(json.dumps({"spec": "FIBA", "t_sec": 0.0, "video": "game1.avi", "H_court_to_image": Ha.tolist(),
+                                 "lens": lens_a.as_dict()}))
+    out = tmp_path / "ff"
+    cli.main(["frame-fit", "--video", str(tmp_path / "game2.avi"), "--calib", str(calib), "--t", "0.5",
+              "--no-graphics-mask", "--k-min", "-0.30", "--k-max", "-0.04", "--k-step", "0.06", "--out-dir", str(out)])
+    txt = capsys.readouterr().out
+    d = json.loads((out / "frame_0_50.json").read_text())
+    assert d["line_score"] >= 0.9, txt
+    lb, H = Lens(**d["lens"]), np.array(d["H_court_to_image"])
+    for x, y in [(1.575 + 6.0, 7.5), (3.0, 2.0), (8.0, 13.0)]:
+        p = lb.distort_pts([HG.court_to_image(H, x, y)])[0]
+        q = lens_b.distort_pts([HG.court_to_image(Hb, x, y)])[0]
+        assert np.hypot(*(p - q)) < 4.0, (x, y)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"t_sec": 0.0, "video": "nope.avi", "H_court_to_image": Ha.tolist()}))
+    with pytest.raises(SystemExit):
+        cli.main(["frame-fit", "--video", str(tmp_path / "game2.avi"), "--calib", str(bad), "--t", "0.5", "--no-graphics-mask"])
