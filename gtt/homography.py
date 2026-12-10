@@ -491,10 +491,16 @@ def line_mask(frame: np.ndarray, chroma_abs: int = 70, chroma_margin: int = 12) 
     선 chroma 75~99, 바닥 84~108 → 잡힌 비율 10~38%, 파란 페인트 위 키·자유투 라인은 chroma 27~53 로 86~100%).
     흰 선은 바닥색을 옅게 할 뿐 더 진하게 만들지 않으므로, 바닥보다 진한 색(유니폼·광고)은 그대로 빠진다.
     """
-    f = frame.astype(np.int16)
-    mn = f.min(axis=2)
-    chroma = f.max(axis=2) - mn
-    mn8 = mn.astype(np.uint8)
+    if frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3:
+        b, g, r = cv2.split(frame)  # numpy 의 axis=2 min/max 보다 10배쯤 빠르다 (값은 같다)
+        mn8 = cv2.min(cv2.min(b, g), r)
+        chroma = cv2.subtract(cv2.max(cv2.max(b, g), r), mn8).astype(np.int16)
+        mn = mn8
+    else:
+        f = frame.astype(np.int16)
+        mn = f.min(axis=2)
+        chroma = f.max(axis=2) - mn
+        mn8 = mn.astype(np.uint8)
     k = max(9, (min(frame.shape[:2]) // 40) | 1)
     tophat = cv2.morphologyEx(mn8, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
     bg = cv2.blur(chroma.astype(np.float32), (2 * k + 1, 2 * k + 1))
@@ -655,6 +661,45 @@ def line_support(dist: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, tol: f
     return n_vis, n_good, int(cross)
 
 
+class LinePrep:
+    """한 화면의 흰 선 정합 준비물: 흰 선 마스크(ignore 뺀 것), 거리 변환, 창 크기별 무게중심 합.
+    같은 화면에 여러 H 를 맞출 때(refine_best 의 여러 번 정합, frame-fit 의 기준 화면 여럿) 한 번만 계산한다.
+    (실제 D201 frame-fit: 정합 한 번에 0.25초 중 마스크·창 합이 0.24초 → 한 화면 5분이 걸렸다)"""
+
+    def __init__(self, frame: np.ndarray | None = None, ignore: np.ndarray | None = None, mask: np.ndarray | None = None):
+        m = (line_mask(frame) > 0) if mask is None else mask.astype(bool)
+        if ignore is not None:
+            m = m & ~ignore
+        self.ignore = ignore
+        self.mask = m.astype(np.float32)
+        self.h, self.w = m.shape
+        self.count = float(self.mask.sum())
+        self._dist = None
+        self._xy = None
+        self._sums: dict = {}
+
+    @property
+    def dist(self) -> np.ndarray:
+        if self._dist is None:
+            self._dist = cv2.distanceTransform((self.mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        return self._dist
+
+    def sums(self, r: int):
+        """(2r+1) 창 안 흰 선 픽셀 수, x 합, y 합."""
+        if r not in self._sums:
+            if self._xy is None:
+                xs = np.tile(np.arange(self.w, dtype=np.float32), (self.h, 1))
+                ys = np.tile(np.arange(self.h, dtype=np.float32)[:, None], (1, self.w))
+                self._xy = (xs, ys)
+            xs, ys = self._xy
+            k = (2 * r + 1, 2 * r + 1)
+            m = self.mask
+            self._sums[r] = (cv2.boxFilter(m, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT),
+                             cv2.boxFilter(m * xs, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT),
+                             cv2.boxFilter(m * ys, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT))
+        return self._sums[r]
+
+
 def refine_homography(
     frame: np.ndarray,
     H: np.ndarray,
@@ -664,6 +709,7 @@ def refine_homography(
     min_matches: int = 30,
     return_support: bool = False,
     ignore: np.ndarray | None = None,
+    prep: LinePrep | None = None,
 ):
     """현재 H 로 투영한 코트 라인을 실제 흰 라인 픽셀에 맞춰 다듬는다.
 
@@ -677,31 +723,25 @@ def refine_homography(
     벗어나는 결과는 받지 않는다 (줌은 화면 이동이 따라가므로 라인 정합이 크기를 크게 바꿀 일이 없다. 0.6 까지 허용했더니
     실제 영상에서 샘플마다 조금씩 줄어 결국 찌그러졌다 — 절대 기준은 CourtTracker.sane).
     """
-    mask = line_mask(frame) > 0
-    if ignore is not None:
-        mask &= ~ignore  # 그래픽의 흰 글자·테두리는 코트 라인이 아니다
-    mask = mask.astype(np.float32)
-    h, w = mask.shape
-    dist = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    if prep is None:
+        prep = LinePrep(frame, ignore)  # 그래픽의 흰 글자·테두리는 코트 라인이 아니다
+    ignore = prep.ignore
+    h, w = prep.h, prep.w
+    dist = prep.dist
 
     def out(Hx, sc):
         return (Hx, sc, line_support(dist, Hx, spec, ignore=ignore)) if return_support else (Hx, sc)
 
     court_pts = _score_pts(spec, 0.2)
-    if mask.sum() < min_matches:
+    if prep.count < min_matches:
         return out(H, 0.0)
-    xs = np.tile(np.arange(w, dtype=np.float32), (h, 1))
-    ys = np.tile(np.arange(h, dtype=np.float32)[:, None], (1, w))
     A0 = key_area(H, spec)
     best_H, best_score = H, _line_score(dist, project(H, court_pts), w, h, ignore=ignore)
     cur = H
     # 넓은 창으로 크게 당긴 뒤 창을 줄여 가며 정밀하게 맞춘다 (coarse-to-fine)
     radii = [r for r in (search_px, max(3, search_px // 2), 3) if r <= search_px]
     for r in dict.fromkeys(radii):
-        k = (2 * r + 1, 2 * r + 1)
-        cnt = cv2.boxFilter(mask, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
-        sx = cv2.boxFilter(mask * xs, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
-        sy = cv2.boxFilter(mask * ys, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
+        cnt, sx, sy = prep.sums(r)
         for _ in range(iterations):
             uv = project(cur, court_pts)
             ok = _visible(uv, w, h, ignore)
@@ -739,11 +779,12 @@ def refine_homography(
 
 
 def refine_rounds(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, ignore: np.ndarray | None = None,
-                  search_px: int = 12, rounds: int = 4, min_gain: float = 0.005):
+                  search_px: int = 12, rounds: int = 4, min_gain: float = 0.005, prep: LinePrep | None = None):
     """refine_homography 를 일치율이 min_gain 넘게 오르는 동안 rounds 번까지 되풀이한다. (H, 일치율, line_support 결과)."""
-    H, score, sup = refine_homography(frame, H, spec, search_px=search_px, return_support=True, ignore=ignore)
+    prep = prep if prep is not None else LinePrep(frame, ignore)
+    H, score, sup = refine_homography(frame, H, spec, search_px=search_px, return_support=True, prep=prep)
     for _ in range(rounds - 1):
-        H2, s2, sup2 = refine_homography(frame, H, spec, search_px=search_px, return_support=True, ignore=ignore)
+        H2, s2, sup2 = refine_homography(frame, H, spec, search_px=search_px, return_support=True, prep=prep)
         if s2 <= score + min_gain:
             break
         H, score, sup = H2, s2, sup2
@@ -751,12 +792,14 @@ def refine_rounds(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, igno
 
 
 def refine_best(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, ignore: np.ndarray | None = None,
-                rounds: int = 4, min_gain: float = 0.005, wide_px: int = 24, wide_below: float = 0.8):
+                rounds: int = 4, min_gain: float = 0.005, wide_px: int = 24, wide_below: float = 0.8,
+                prep: LinePrep | None = None):
     """refine_rounds 를 하고, 일치율이 wide_below 에 못 미치면 wide_px 창으로도 해 보고 일치율이 높은 쪽. (H, 일치율, support)
     시작 H 가 라인에서 12px 넘게 떨어져 있으면 12px 창은 가까운 선만 끌어당겨 0.4~0.6 에 멈춘다."""
-    best = refine_rounds(frame, H, spec, ignore=ignore, rounds=rounds, min_gain=min_gain)
+    prep = prep if prep is not None else LinePrep(frame, ignore)
+    best = refine_rounds(frame, H, spec, rounds=rounds, min_gain=min_gain, prep=prep)
     if best[1] < wide_below and wide_px > 0:
-        w = refine_rounds(frame, H, spec, ignore=ignore, search_px=wide_px, rounds=rounds, min_gain=min_gain)
+        w = refine_rounds(frame, H, spec, search_px=wide_px, rounds=rounds, min_gain=min_gain, prep=prep)
         if w[1] > best[1]:
             best = w
     return best
@@ -783,21 +826,16 @@ def _line_score(dist: np.ndarray, uv: np.ndarray, w: int, h: int, tol: float = 4
 
 
 def line_residual(frame: np.ndarray, H: np.ndarray, spec: CourtSpec = FIBA, cap: float = 6.0,
-                  ignore: np.ndarray | None = None, mask: np.ndarray | None = None) -> tuple[float, int]:
+                  ignore: np.ndarray | None = None, mask: np.ndarray | None = None,
+                  prep: LinePrep | None = None) -> tuple[float, int]:
     """투영한 코트 라인 점에서 주변(±cap px) 흰 라인 픽셀의 무게중심(=라인 가운데)까지 평균 거리(px, cap 에서 자름)와
     쓴 점 수. 일치율(±4px 안 비율)보다 세밀해서, 렌즈 휨처럼 몇 px 차이를 가를 때 쓴다. 주변에 라인이 없으면 cap."""
-    m = (line_mask(frame) > 0) if mask is None else mask.astype(bool)
-    if ignore is not None:
-        m = m & ~ignore
-    h, w = m.shape
-    mf = m.astype(np.float32)
+    if prep is None:
+        prep = LinePrep(frame, ignore, mask=mask)
+    ignore = prep.ignore
+    h, w = prep.h, prep.w
     r = int(math.ceil(cap))
-    k = (2 * r + 1, 2 * r + 1)
-    xs = np.tile(np.arange(w, dtype=np.float32), (h, 1))
-    ys = np.tile(np.arange(h, dtype=np.float32)[:, None], (1, w))
-    cnt = cv2.boxFilter(mf, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
-    sx = cv2.boxFilter(mf * xs, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
-    sy = cv2.boxFilter(mf * ys, -1, k, normalize=False, borderType=cv2.BORDER_CONSTANT)
+    cnt, sx, sy = prep.sums(r)
     pts = _score_pts(spec, 0.1)
     uv = project(H, pts)
     ok = _visible(uv, w, h, ignore, border=r + 1)

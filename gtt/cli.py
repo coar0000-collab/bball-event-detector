@@ -1328,6 +1328,7 @@ class _FrameFitter:
             kp2, d2 = self._feats(img, ign)
             if d2 is None or len(kp2) < 40:
                 continue
+            prep = HG.LinePrep(img, ign)  # 기준 화면이 여럿이어도 이 k1 로 편 화면의 흰 선 준비는 한 번만
             for name, Ha, kp1, d1, _ in anchors:
                 if d1 is None:
                     continue
@@ -1339,7 +1340,7 @@ class _FrameFitter:
                 F, inl = cv2.findHomography(p1, p2, HG.ROBUST, 3.0)
                 if F is None or inl is None or int(inl.sum()) < 40:
                     continue
-                Hr, sc, sup = HG.refine_best(img, F @ Ha, self.spec, ignore=ign, rounds=6, wide_px=self.wide_px)
+                Hr, sc, sup = HG.refine_best(img, F @ Ha, self.spec, ignore=ign, rounds=6, wide_px=self.wide_px, prep=prep)
                 out.append({"k": k, "anchor": name, "H": Hr, "score": float(sc), "sup": tuple(sup),
                             "ok": bool(HG.support_ok(sup)), "inliers": int(inl.sum())})
         return out
@@ -1374,10 +1375,12 @@ class _FrameFitter:
         # 평균 거리(line_residual)가 가장 작은 것으로 고른다 (lens-fit 과 같은 기준)
         top = max((pool[i]["ok"], pool[i]["score"]) for i in group)
         near = [i for i in group if pool[i]["ok"] == top[0] and pool[i]["score"] >= top[1] - 0.02]
-        res = []
+        res, preps = [], {}
         for i in near:
-            lt = self.lens_of(pool[i]["k"])
-            res.append(HG.line_residual(lt.undistort(raw), pool[i]["H"], self.spec, ignore=self.ignore_of(pool[i]["k"]))[0])
+            k = pool[i]["k"]
+            if k not in preps:
+                preps[k] = HG.LinePrep(self.lens_of(k).undistort(raw), self.ignore_of(k))
+            res.append(HG.line_residual(None, pool[i]["H"], self.spec, prep=preps[k])[0])
         bi = near[int(np.argmin(res))]
         members: dict = {}
         for j in range(n):
