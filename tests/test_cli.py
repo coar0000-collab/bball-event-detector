@@ -796,6 +796,15 @@ def test_judge_shots_swaps_low_score_fit_when_neighbours_agree(tmp_path, capsys,
     assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "", txt
     r, txt = run("--near-below", "0.8", "--near-s", "0.5", "--near-agree", "3")  # 옆 화면 둘뿐 → 셋이 못 모임
     assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "low_score_none", txt
+    # 먼 쪽만 늘어난 H (림 가로줄에서 멀수록 y 로 7% 더): 화면 전체 격자점 중앙값으로는 0.3m 안이라 같은 자리로 보이지만
+    # 발 자리는 0.3m 넘게 다르다 (실제 D201 2153.5: 발 자리 0.4m, 예전 앵커의 H 는 같은 화면 일치율 0.88~0.90)
+    T = np.array([[1, 0, 0], [0, 1.07, -7.5 * 0.07], [0, 0, 1]])
+    r, txt = run("--near-below", "0.8")
+    assert r["h_source"] == "frame-fit-near" and r["ff_near_why"] == "low_score", txt
+    assert float(r["ff_own_gap_m"]) <= 0.3 and float(r["ff_near_foot_m"]) > 0.15, txt
+    assert r["points"] == "3" and abs(float(r["margin_m"]) - 0.4) < 0.12, txt
+    r, txt = run("--near-below", "0.8", "--near-foot-m", "1.0")  # 발 자리를 안 보면(예전 규칙) 같은 자리로 봄
+    assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "low_score_same", txt
 
 
 def test_calib_points_fits_view_from_clicked_landmarks(tmp_path, capsys):
