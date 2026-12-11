@@ -231,6 +231,12 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
     if not len(d):
         return None
     n_near = n[int(np.argmin(d))]
+    # 바깥 방향 n 은 코트의 바깥 방향을 화면에 옮긴 것이라 원근 때문에 화면의 라인과 수직이 아니다 (윙에서 40° 넘게 기울기도
+    # 한다). 그 방향으로 자르면 라인 폭이 1/cos 배로 길게 잡혀 '두꺼운 덩어리'로 버려졌다 → 허용 폭을 그만큼 늘린다.
+    tan = np.gradient(a, axis=0)
+    tan /= np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-9)
+    cos_n = np.abs(n[:, 0] * -tan[:, 1] + n[:, 1] * tan[:, 0])
+    max_run = 8.0 / np.maximum(cos_n, 0.3)
     ts = np.arange(-search_px, search_px + 1)
     bad = None
     if ignore is not None:
@@ -252,7 +258,7 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
                 while j + 1 < len(on) and on[j + 1]:
                     j += 1
                 # 너무 두꺼운 덩어리(신발·유니폼·큰 흰 면)나 창 끝에 걸린 줄은 버린다
-                if j - k + 1 <= 8 and k > 0 and j < len(on) - 1:
+                if j - k + 1 <= max_run[i] and k > 0 and j < len(on) - 1:
                     out.append((ts[k] + ts[j]) / 2.0)
                 k = j + 1
             else:
@@ -278,6 +284,9 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
                 out.append(float(x))
         return out
 
+    a_near = a[int(np.argmin(d))]
+    t_near = np.array([-n_near[1], n_near[0]])  # 발에서 가장 가까운 라인 점의 라인 방향
+
     def collect(lo, hi):
         idx = np.flatnonzero((d >= lo) & (d <= hi))
         if len(idx) > 60:
@@ -286,7 +295,7 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
         for i in idx:
             r = runs_at(i)
             if r:
-                res.append((r, n[i], others_at(i)))
+                res.append((r, n[i], others_at(i), float((a[i] - a_near) @ t_near)))
         return res
 
     samples = collect(exclude_px, reach_px)
@@ -294,17 +303,25 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
         samples += collect(reach_px + 1e-6, far_reach_px)
     if len(samples) < min_samples:
         return None
+    r = _snap_shift(samples, n_near, min_samples, search_px)
+    if r is None:  # 계산 라인이 칠한 라인과 비스듬히 엇갈리면(렌즈 휨이 틀린 화면 가장자리) 차이가 조각마다 달라 밀림 하나로 안 맞는다
+        r = _snap_tilt(samples, n_near, min_samples, search_px)
+    return r
+
+
+def _snap_shift(samples, n_near, min_samples, search_px):
+    """3점 라인 조각들이 계산 라인에서 화면 전체로 (du, dv) 밀렸다고 보고 발 자리 차이를 잰다 (_snap_three)."""
 
     def near(r, x):
         return any(abs(q - x) <= 2.0 for q in r)
 
     # 투표: '3점 라인이 c 에 있다' → 조각마다 c 에 줄이 보이면 1점, 창 안에 들어오는 다른 코트 라인도 제자리(c + o)에 보이면
     # 그 비율만큼 더한다.
-    cands = sorted({round(x * 2) / 2 for r, _, _ in samples for x in r})
+    cands = sorted({round(x * 2) / 2 for r, _, _, _ in samples for x in r})
     seen, score = [], []
     for c in cands:
         n3 = sc = 0.0
-        for r, _, os_ in samples:
+        for r, _, os_, _ in samples:
             if near(r, c):
                 n3 += 1
                 sc += 1
@@ -322,32 +339,97 @@ def _snap_three(m, H, u, v, spec, side, exclude_px, reach_px, search_px, min_sam
     other = [sv for c, sv in zip(cands, score) if abs(c - c0) > 4.0]
     if other and max(other) >= 0.6 * score[best]:
         return None
-    samples = [(r, ni) for r, ni, _ in samples]
+    samples = [(r, ni, sa) for r, ni, _, sa in samples]
     # 라인이 화면에서 (du, dv) 만큼 통째로 밀렸다고 보고 맞춘다: 조각마다 차이 = 그 자리 바깥 방향 · (du, dv).
     # 아크를 따라 바깥 방향이 돌아가므로, 발에서 먼 조각까지 쓸 때 차이를 그냥 평균하면 발 자리 값과 달라진다.
     pred = np.full(len(samples), c0)
     t = np.zeros(2)
     for it in range(3):
         tol = 3.0 if it == 0 else 2.0
-        rows, offs = [], []
-        for (r, ni), p in zip(samples, pred):
+        rows, offs, ss = [], [], []
+        for (r, ni, sa), p in zip(samples, pred):
             x = min(r, key=lambda q: abs(q - p))
             if abs(x - p) <= tol:
                 rows.append(ni)
                 offs.append(x)
+                ss.append(sa)
         if len(offs) < min_samples:
             return None
         A, b = np.array(rows), np.array(offs)
         lam = 1e-3 * len(b)
         t = np.linalg.solve(A.T @ A + lam * np.eye(2), A.T @ b)
-        pred = np.array([float(ni @ t) for _, ni in samples])
+        pred = np.array([float(ni @ t) for _, ni, _ in samples])
     res = b - A @ t
     if float(np.median(np.abs(res))) > 1.5:
         return None
     off = float(n_near @ t)
-    if abs(off) > search_px - 2:
+    if abs(off) > search_px - 2 or not _snap_spans_foot(np.array(ss), b):
         return None
     return off, len(b), n_near
+
+
+def _snap_spans_foot(s: np.ndarray, x: np.ndarray, flat_px: float = 3.0) -> bool:
+    """쓴 조각이 발 양쪽에 다 있거나(라인 방향 s 의 부호가 둘 다), 한쪽뿐이면 차이가 거의 같을 때(flat_px 안)만 믿는다.
+    한쪽 먼 조각들의 차이가 s 따라 달라지면 발 자리 값은 어떤 식으로 늘여도 짐작일 뿐이다 (합성: 윙에서 H 가 4° 돌아간 화면,
+    발 한쪽 63~97px 조각만 잡혀 -6~-15px → 발 자리 -10px 로 보정했는데 실제는 0.2px)."""
+    return bool((s.min() < -5.0 and s.max() > 5.0) or (x.max() - x.min()) <= flat_px)
+
+
+def _snap_tilt(samples, n_near, min_samples, search_px, tol: float = 1.5, max_slope: float = 0.35, tries: int = 2500):
+    """계산 라인과 칠한 라인이 발 근처에서 비스듬히 엇갈린다고 보고(차이 = a + b·s, s = 발에서 가장 가까운 라인 점부터 라인 방향
+    px) 발 자리 차이 a 를 잰다. 조각마다 보이는 흰 줄 후보 둘씩 골라 직선을 세우고(RANSAC) 가장 많은 조각이 지나는 것.
+    실제 KBA D201 2153.5: 먼 코너, 렌즈 휨 k1 이 틀린 화면(-0.02, 일치율 0.70)에서 계산 라인이 칠한 라인과 약 10° 엇갈려
+    밀림 하나로는 안 맞아 보정을 못 했고, 기준 화면마다 라인까지 거리가 -0.77~+0.06m 로 갈려 3점이 2점이 됐다.
+    다른 직선(나란한 사이드라인 등)도 그만큼 그럴듯하면 믿지 않는다 (None)."""
+    K = np.array([k for k, (r, _, _, _) in enumerate(samples) for _ in r])
+    X = np.array([x for r, _, _, _ in samples for x in r], float)
+    S = np.array([s for _, _, _, s in samples], float)
+    if len(X) < 2:
+        return None
+    rng = np.random.default_rng(0)
+    m = len(X)
+    if m * (m - 1) // 2 <= tries:
+        pairs = [(i, j) for i in range(m) for j in range(i + 1, m)]
+    else:
+        pairs = [tuple(rng.choice(m, 2, replace=False)) for _ in range(tries)]
+    n_s = len(samples)
+    models = []
+    for i, j in pairs:
+        if K[i] == K[j] or abs(S[K[i]] - S[K[j]]) < 5.0:
+            continue
+        b = (X[j] - X[i]) / (S[K[j]] - S[K[i]])
+        if abs(b) > max_slope:
+            continue
+        a0 = X[i] - b * S[K[i]]
+        if abs(a0) > search_px - 2:
+            continue
+        hit = np.abs(X - (a0 + b * S[K])) <= tol
+        models.append((len(set(K[hit].tolist())), a0, b))
+    if not models:
+        return None
+    models.sort(key=lambda q: (-q[0], abs(q[1])))
+    inl, a0, b = models[0]
+    if inl < max(min_samples, 0.6 * n_s):
+        return None
+    if any(q[0] >= 0.6 * inl and abs(q[1] - a0) > 4.0 for q in models[1:]):
+        return None
+    for _ in range(2):  # 가장 가까운 줄로 다시 맞춤
+        pred = a0 + b * S[K]
+        best = {}
+        for k, x, pr in zip(K, X, pred):
+            if abs(x - pr) <= tol and (k not in best or abs(x - pr) < abs(best[k] - pr)):
+                best[k] = x
+        if len(best) < min_samples:
+            return None
+        ks = np.array(list(best))
+        A = np.c_[np.ones(len(ks)), S[ks]]
+        y = np.array([best[k] for k in ks])
+        a0, b = np.linalg.lstsq(A, y, rcond=None)[0]
+    if float(np.median(np.abs(y - A @ np.array([a0, b])))) > 1.0 or abs(a0) > search_px - 2 or abs(b) > max_slope:
+        return None
+    if not _snap_spans_foot(S[ks], y):
+        return None
+    return float(a0), len(ks), n_near
 
 
 def classify_click(H: np.ndarray, u: float, v: float, spec: CourtSpec = FIBA, side: str | None = None,

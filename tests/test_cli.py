@@ -12,7 +12,7 @@ from gtt import scorebug as SB
 from gtt.court import FIBA, landmarks
 from gtt.video import Video
 
-from test_homography import make_scene
+from test_homography import half_court_scene, make_scene
 
 FPS = 10
 
@@ -540,7 +540,7 @@ def test_hidden_lines_learns_court_spots_the_camera_never_sees(tmp_path, capsys)
     """캘리브레이션 화면에서 화면 안인데도 늘 흰 선이 안 보이는 자리(예: 화면 아래 끝 가까운 사이드라인)를 찾아 규격 JSON 의
     hidden 으로 저장하고, 그 규격으로는 맞는 H 의 일치율·줄 검사가 제대로 나온다.
     (실제 KBA D201: 가까운 사이드라인·코너 직선·하프라인 아래쪽이 늘 0~15% → 맞는 H 도 0.57~0.67, 줄 10개 중 5~6개)"""
-    from test_homography import make_scene
+    from test_homography import half_court_scene, make_scene
 
     frame, H = make_scene(shift=(-200.0, 0.0))
     # 코트 y=0 사이드라인을 따라 띠를 칠해 가린다 (관중·기록석에 늘 가리는 자리)
@@ -822,19 +822,6 @@ def test_spec_fit_finds_painted_three_radius(tmp_path, capsys):
     assert cli._spec(str(out)).three_radius == 6.75
 
 
-def _half_court_scene(painted, seed=0):
-    """왼쪽 반코트를 옆에서 본 화면 (먼 사이드라인 위, 가까운 사이드라인 아래 끝). painted: 바닥에 칠한 라인 규격."""
-    top, T = HG.render_topdown(FIBA, px_per_m=40)
-    top[:] = (70, 140, 200)  # render_topdown 이 그린 FIBA 라인은 지우고 painted 만 칠한다
-    rng = np.random.default_rng(seed)
-    tex = cv2.GaussianBlur(rng.integers(0, 60, top.shape[:2], dtype=np.uint8), (5, 5), 0)
-    top = cv2.add(top, cv2.merge([tex, tex, tex]))
-    HG.draw_court(top, T, painted, (255, 255, 255), 3)
-    Hc = cv2.getPerspectiveTransform(np.float32([[0, 0], [14, 0], [14, 15], [0, 15]]),
-                                     np.float32([[120, 180], [1200, 160], [1380, 760], [-60, 740]])).astype(float)
-    return cv2.warpPerspective(top, Hc @ np.linalg.inv(T), (1280, 720), borderValue=(40, 40, 40)), Hc
-
-
 def test_spec_fit_not_fooled_by_anchor_fitted_with_wrong_arc(tmp_path, capsys):
     """실제 KBA D201: 칠한 아크는 6.75m 인데 앵커 H 를 7.15m 규격으로 맞춰서 H 가 아크에 맞게 늘어나 있었고(자유투 원 1.9~2.07m),
     그 H 로 재니 spec-fit 이 7.15 를 골랐다. 3점 줄을 빼고 림 중심 크기 찾기로 다시 맞춘 H 로 재면 6.75 를 고르고,
@@ -842,7 +829,7 @@ def test_spec_fit_not_fooled_by_anchor_fitted_with_wrong_arc(tmp_path, capsys):
     import dataclasses
 
     painted = dataclasses.replace(FIBA, ft_circles=1.0)
-    frame, Htrue = _half_court_scene(painted)
+    frame, Htrue = half_court_scene(painted)
     wrong = dataclasses.replace(FIBA, three_radius=7.15, hidden=((14.0, 0.0, 29.0, 15.0),))
     s, (rx, ry) = 6.75 / 7.15, FIBA.rim("left")
     S = np.array([[s, 0, rx * (1 - s)], [0, s, ry * (1 - s)], [0, 0, 1]])
@@ -928,7 +915,7 @@ def test_spec_fit_joint_finds_arc_center_and_radius(tmp_path, capsys):
     import dataclasses
 
     painted = dataclasses.replace(FIBA, rim_from_baseline=1.775, ft_circles=2.0, no_charge=1.0)
-    frame, Htrue = _half_court_scene(painted)
+    frame, Htrue = half_court_scene(painted)
     video = tmp_path / "v.avi"
     w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
     for _ in range(10):

@@ -591,3 +591,49 @@ def test_key_paint_fit_catches_key_shifted_where_lines_hidden():
     # 페인트 없는 코트는 판단하지 않음
     plain = cv2.warpPerspective(HG.render_topdown(FIBA, px_per_m=40)[0], Hc, (1280, 720), borderValue=(40, 40, 40))
     assert HG.key_paint_colors(plain, H, FIBA) is None and HG.key_paint_fit(plain, H, None, FIBA) == (None, 0)
+
+
+def half_court_scene(painted, seed=0):
+    """왼쪽 반코트를 옆에서 본 화면 (먼 사이드라인 위, 가까운 사이드라인 아래 끝). painted: 바닥에 칠한 라인 규격."""
+    top, T = HG.render_topdown(FIBA, px_per_m=40)
+    top[:] = (70, 140, 200)  # render_topdown 이 그린 FIBA 라인은 지우고 painted 만 칠한다
+    rng = np.random.default_rng(seed)
+    tex = cv2.GaussianBlur(rng.integers(0, 60, top.shape[:2], dtype=np.uint8), (5, 5), 0)
+    top = cv2.add(top, cv2.merge([tex, tex, tex]))
+    HG.draw_court(top, T, painted, (255, 255, 255), 3)
+    Hc = cv2.getPerspectiveTransform(np.float32([[0, 0], [14, 0], [14, 15], [0, 15]]),
+                                     np.float32([[120, 180], [1200, 160], [1380, 760], [-60, 740]])).astype(float)
+    return cv2.warpPerspective(top, Hc @ np.linalg.inv(T), (1280, 720), borderValue=(40, 40, 40)), Hc
+
+
+def _rot_about(px, deg):
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    T = np.array([[1, 0, px[0]], [0, 1, px[1]], [0, 0, 1.0]])
+    return T @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ np.linalg.inv(T)
+
+
+def test_snap_fixes_line_crossing_at_an_angle_near_corner():
+    """실제 KBA D201 2153.5: 먼 코너에서 렌즈 휨이 틀린 화면의 H 가 칠한 라인과 약 10° 엇갈려, 밀림 하나로 보는 라인 보정이
+    안 걸리고 3점(발끝이 라인 바깥 4~5px)이 2점이 됐다. 차이가 라인 따라 달라지는 것(기울기)까지 보고 발 자리 차이를 잰다."""
+    frame, Ht = half_court_scene(FIBA)
+    u, v = HG.project(Ht, np.array([(2.6, 0.80)]))[0]  # 먼 코너, 코너 직선 바깥 10cm (아크와 만나는 자리 옆)
+    true = HG.classify_click(Ht, u, v, FIBA, side="left", foot="toe")
+    Hb = _rot_about(HG.project(Ht, np.array([(3.4, 0.9)]))[0], 4) @ Ht
+    plain = HG.classify_click(Hb, u, v, FIBA, side="left", foot="toe")
+    assert true.points == 3 and plain.points == 2  # 보정 없이 H 만으로는 뒤집힌다
+    snap = HG.classify_click(Hb, u, v, FIBA, side="left", foot="toe", frame=frame)
+    assert snap.line_snap_px is not None and snap.points == 3 and abs(snap.margin - true.margin) < 0.05
+
+
+def test_snap_does_not_extrapolate_far_one_sided_trend():
+    """발 한쪽 먼 조각만 잡히고 차이가 조각마다 다르면(H 가 돌아간 화면) 발 자리 값을 짐작하지 않는다 — 합성 윙에서 그대로
+    늘여 -10px 로 보정해 14cm 틀렸다. 그때는 보정하지 않고 H 값을 쓴다."""
+    frame, Ht = half_court_scene(FIBA)
+    u, v = HG.project(Ht, np.array([(7.9, 5.0)]))[0]
+    Hb = _rot_about(HG.project(Ht, np.array([(8.0, 4.3)]))[0], 4) @ Ht
+    true = HG.classify_click(Ht, u, v, FIBA, side="left", foot="toe")
+    snap = HG.classify_click(Hb, u, v, FIBA, side="left", foot="toe", frame=frame)
+    assert snap.line_snap_px is None or abs(snap.margin - true.margin) < 0.05
+    # 기울지 않은 윙: 바깥 방향이 화면 라인과 비스듬해도(원근) 라인을 찾는다
+    ok = HG.classify_click(Ht, u, v, FIBA, side="left", foot="toe", frame=frame)
+    assert ok.line_snap_px is not None and abs(ok.margin - true.margin) < 0.05
