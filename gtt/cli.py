@@ -1537,7 +1537,36 @@ def _shot_key(r: dict) -> str:
 
 _FF_KEYS = ("ff_k1", "ff_score", "ff_support", "ff_anchor", "ff_votes", "ff_routes", "ff_agree_anchors", "ff_rival_score",
             "ff_rival_votes", "ff_rival_gap_m", "ff_margin_lo", "ff_margin_hi", "ff_split", "ff_near_s", "ff_own_votes",
-            "ff_own_gap_m", "ff_key_fit", "ff_rival_key_fit")
+            "ff_own_gap_m", "ff_key_fit", "ff_rival_key_fit", "ff_near_why", "ff_own_score", "ff_near_agree")
+
+
+def _near_consensus(ff, raw_v, raw, t: float, side, own: dict, near_s: float, step: float, min_votes: int, gain: float,
+                    agree_m: float, need: int):
+    """슛 화면 자체 결과(own)의 일치율이 낮을 때: 옆 화면들(가까운 것부터)에서 맞춘 H 중 그 화면에서 같은 자리 기준 화면이
+    min_votes 이상이고 일치율이 own 보다 gain 이상 높은 것을 슛 화면으로 옮겨 오고(특징점 화면 변환, 흰 선에 다시 맞추며
+    agree_m 넘게 옮겨지면 옮긴 그대로), 서로 다른 시각 need 개가 슛 화면에서 같은 자리(agree_m 안)로 모이면 가장 가까운 시각의
+    것을 돌려준다: (옮긴 후보, 그 화면 정보, 옮긴 무리, 시각 차, 모인 수) 또는 None.
+    실제 KBA D201 2153.5: 슛 화면은 일치율 0.70 인데 기준 화면 6/6 이 먼 코너를 한 줄(약 17px) 밀린 같은 자리로 모아 3점이
+    2점이 됐고, 0.5초 앞뒤 화면은 0.89·0.86 이었다. 화면 하나의 흐림·가림은 투표로 못 거르므로 시각이 다른 화면끼리 맞춰 본다."""
+    got = []
+    for dt in _near_offsets(near_s, step):
+        if t + dt < 0:
+            continue
+        raw2 = raw_v.frame_at(t + dt)
+        b2, i2, m2 = ff.choose(raw2, ff.candidates(raw2, side=side))
+        if b2 is None or i2["votes"] < min_votes or b2["score"] < own["score"] + gain:
+            continue
+        cb = ff.carry(raw2, raw, b2, max_move_m=agree_m)
+        if cb is None:
+            continue
+        got.append((dt, cb, i2, m2, raw2))
+        for g in got:
+            n = sum(1 for h in got if h is g or max(ff.gap(g[1], h[1]), ff.gap(h[1], g[1])) <= agree_m)
+            if n >= need:
+                dt0, cb0, i0, m0, raw0 = g
+                cm = [c for c in (ff.carry(raw0, raw, m, refine=False) for m in m0) if c is not None]
+                return cb0, i0, cm, dt0, n
+    return None
 
 
 def _near_offsets(near_s: float, step: float) -> list[float]:
@@ -1921,7 +1950,7 @@ def cmd_judge_shots(a):
         raw = raw_v.frame_at(t)
         t0 = time.time()
         best, info, members = ff.choose(raw, ff.candidates(raw, side=side))
-        near_s, own, own_votes = "", None, info["votes"]
+        near_s, own, own_votes, why, near_agree = "", None, info["votes"], "", ""
         if a.near_s > 0 and (best is None or (info["votes"] < a.min_votes and info["routes"] >= a.min_votes)):
             # 슛 화면에서 기준 화면들이 한 자리로 모이지 않으면(선수에 라인이 가림·흐림) 바로 옆 화면에서 맞춰 옮겨 온다
             own = best
@@ -1938,7 +1967,23 @@ def cmd_judge_shots(a):
                 cm = [c for c in (ff.carry(raw2, raw, m, refine=False) for m in m2) if c is not None]
                 kf = ff.key_fit(raw, cb)
                 best, info, members, near_s = cb, dict(i2, key_fit="" if kf is None else round(kf, 3)), cm, round(dt, 2)
+                why = "few_votes"
                 break
+        elif a.near_s > 0 and a.near_below > 0 and best is not None and best["score"] < a.near_below:
+            # 슛 화면 일치율이 낮으면(흐림·가림) 기준 화면들이 한 자리로 모여도 같이 틀린 자리일 수 있다 → 일치율이 높은 옆 화면들이
+            # 슛 화면에서 서로 같은 자리로 모이고 그 자리가 슛 화면 결과와 다를 때만 바꾼다
+            nc = _near_consensus(ff, raw_v, raw, t, side, best, a.near_s, a.near_step, a.min_votes, a.near_gain, a.agree_m,
+                                 a.near_agree)
+            if nc is None:
+                why = "low_score_none"  # 옆 화면이 같은 자리로 모이지 않음 → 슛 화면 결과 그대로
+            elif ff.gap(nc[0], best) <= a.agree_m:
+                why, near_agree = "low_score_same", nc[4]  # 옆 화면들도 같은 자리 → 그대로
+            else:
+                own = best
+                cb, i2, cm, dt, n_ag = nc
+                kf = ff.key_fit(raw, cb)
+                best, info, members, near_s = cb, dict(i2, key_fit="" if kf is None else round(kf, 3)), cm, round(dt, 2)
+                why, near_agree = "low_score", n_ag
         took = time.time() - t0
         for k in _CALL_KEYS + _FF_KEYS + ("court_points", "h_source", "h_gap_s", "h_agree_m", "h_votes", "h_cam_px", "h_reject"):
             r2.pop(k, None)
@@ -1980,7 +2025,9 @@ def cmd_judge_shots(a):
                    "ff_margin_hi": round(max(margins), 2), "ff_split": split, "ff_near_s": near_s,
                    "ff_key_fit": info.get("key_fit", ""), "ff_rival_key_fit": info.get("rival_key_fit", ""),
                    "ff_own_votes": "" if near_s == "" else own_votes,
-                   "ff_own_gap_m": "" if near_s == "" or own is None else round(ff.gap(best, own), 2)})
+                   "ff_own_gap_m": "" if near_s == "" or own is None else round(ff.gap(best, own), 2),
+                   "ff_near_why": why, "ff_own_score": "" if near_s == "" or own is None else round(own["score"], 3),
+                   "ff_near_agree": near_agree})
         if r.get("line_call") in ("on", "behind"):
             r2["points"] = 2 if r["line_call"] == "on" else 3
         if is_ft:
@@ -1992,7 +2039,9 @@ def cmd_judge_shots(a):
               + f"  [k1 {best['k']:+.2f} 일치율 {best['score']:.2f} 같은 자리 {info['votes']}/{info['routes']} 기준 {best['anchor']}"
               + (f" 키 색 {info['key_fit']}" if info.get("key_fit", "") != "" else "")
               + (f", 다른 자리 최고 {info['rival_score']}({info['rival_votes']}표)" if info["rival_score"] != "" else "")
-              + (f", 옆 화면 {near_s:+.2f}s 에서 옮겨 옴" if near_s != "" else "") + f", {took:.0f}초]")
+              + (f", 옆 화면 {near_s:+.2f}s 에서 옮겨 옴" if near_s != "" else "")
+              + (f"(슛 화면 일치율 {own['score']:.2f}, 옆 화면 {near_agree}개가 같은 자리)" if why == "low_score" else "")
+              + f", {took:.0f}초]")
         if img_dir is not None:
             stem = f"shot_{t:.2f}".replace(".", "_")
             ff.save(img_dir, stem, raw, t, best, info)
@@ -2007,7 +2056,8 @@ def cmd_judge_shots(a):
     fit = [r for r in out if str(r.get("h_source", "")).startswith("frame-fit")]
     n_low = sum(1 for r in fit if int(r.get("ff_votes") or 0) < a.min_votes)
     n_near = sum(1 for r in fit if r.get("h_source") == "frame-fit-near")
-    print(f"저장: {a.out} ({len(out)}개, 판정 {len(fit)}개, 옆 화면에서 옮겨 옴 {n_near}개, "
+    n_lowsc = sum(1 for r in fit if r.get("ff_near_why") == "low_score")
+    print(f"저장: {a.out} ({len(out)}개, 판정 {len(fit)}개, 옆 화면에서 옮겨 옴 {n_near}개(일치율 낮아서 {n_lowsc}개), "
           f"같은 자리 기준 화면 {a.min_votes}개 미만 {n_low}개)")
 
 
@@ -2712,6 +2762,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--min-votes", type=int, default=2, help="같은 자리로 모인 기준 화면이 이보다 적으면 옆 화면에서 맞춰 옮겨 옴")
     q.add_argument("--near-s", type=float, default=1.0, help="옆 화면을 슛 시각 앞뒤 몇 초까지 볼지 (0 = 안 봄)")
     q.add_argument("--near-step", type=float, default=0.5)
+    q.add_argument("--near-below", type=float, default=0.0,
+                   help="슛 화면 일치율이 이보다 낮으면 옆 화면들에서 맞춘 H 가 슛 화면에서 같은 자리로 모일 때 그것으로 바꿈 (0 = 안 함)")
+    q.add_argument("--near-gain", type=float, default=0.1, help="--near-below: 옆 화면 일치율이 슛 화면보다 이만큼 높아야 씀")
+    q.add_argument("--near-agree", type=int, default=2, help="--near-below: 같은 자리로 모여야 하는 옆 화면(서로 다른 시각) 수")
     q.add_argument("--img-dir", default=None, help="슛마다 겹친 그림(발 자리 빨간 원)과 그 화면 캘리브레이션 JSON")
     q.add_argument("--redo", action="store_true", help="--out 에 이미 있는 슛도 다시")
     q.add_argument("--no-motion", action="store_true", help="슛 앞 2초 화면 움직임(pre_motion, 자유투 단서)을 재지 않음")

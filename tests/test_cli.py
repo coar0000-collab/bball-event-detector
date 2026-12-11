@@ -624,19 +624,21 @@ def test_frame_fit_finds_per_frame_lens_for_zoomed_view(tmp_path, capsys):
         assert np.hypot(*(p - q)) < 20.0, (x, y)
 
 
-def _ff_video(tmp_path, pan_before=False):
+def _ff_video(tmp_path, pan_before=False, pan_after=False):
     """기준 화면 A(k1 -0.10, t=0), 대상 화면 B(k1 -0.22, 옆으로 돈 화면, t=1~2s), 기준 화면 C(k1 -0.16, t=2~3s).
-    pan_before: t=1.0~1.4s 는 B 보다 덜 돈 화면(같은 k1) — 슛 화면(1.5s) 바로 앞 화면."""
+    pan_before: t=1.0~1.4s 는 B 보다 덜 돈 화면(같은 k1) — 슛 화면(1.5s) 바로 앞 화면.
+    pan_after: t=2.0~2.4s 는 B 보다 더 돈 화면(같은 k1) — 슛 화면 바로 뒤 화면 (C 는 2.5s~)."""
     from test_lens import distorted_scene
 
     raw_a, _, lens_a, Ha = distorted_scene(-0.10, shift=(0.0, 0.0))
     raw_b, _, lens_b, Hb = distorted_scene(-0.22, shift=(-90.0, 15.0))
     raw_b0 = distorted_scene(-0.22, shift=(-60.0, 10.0))[0] if pan_before else raw_b
     raw_c, _, lens_c, Hc = distorted_scene(-0.16, shift=(40.0, -10.0))
+    raw_b1 = distorted_scene(-0.22, shift=(-115.0, 20.0))[0] if pan_after else raw_c
     video = tmp_path / "zoom.avi"
     w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (1280, 720))
     for i in range(30):
-        w.write(raw_a if i < 10 else raw_b0 if i < 15 else raw_b if i < 20 else raw_c)
+        w.write(raw_a if i < 10 else raw_b0 if i < 15 else raw_b if i < 20 else raw_b1 if i < 25 else raw_c)
     w.release()
     calibs = []
     for name, t, H, lens in [("A", 0.0, Ha, lens_a), ("C", 2.5, Hc, lens_c)]:
@@ -746,6 +748,54 @@ def test_judge_shots_carries_fit_from_neighbouring_frame(tmp_path, capsys, monke
     assert r["h_source"] == "frame-fit-near" and r["ff_near_s"] == "-0.5" and r["ff_own_votes"] == "0", txt
     assert r["points"] == "3" and abs(float(r["margin_m"]) - 0.4) < 0.12, txt
     assert cli._near_offsets(1.0, 0.5) == [-0.5, 0.5, -1.0, 1.0]
+
+
+def test_judge_shots_swaps_low_score_fit_when_neighbours_agree(tmp_path, capsys, monkeypatch):
+    """슛 화면 일치율이 낮고(흐림·가림) 기준 화면들이 같이 틀린 자리로 모이면 투표로는 못 거른다 (실제 KBA D201 2153.5: 0.70,
+    6/6, 먼 코너 한 줄 밀림 → 3점이 2점). --near-below: 일치율이 높은 앞뒤 화면 둘이 슛 화면으로 옮겨서 같은 자리로 모이고
+    슛 화면 결과와 다르면 그것으로 판정한다. 옆 화면이 하나뿐이거나 일치율이 충분하면 바꾸지 않는다."""
+    video, calibs, lens_b, Hb = _ff_video(tmp_path, pan_before=True, pan_after=True)
+    th = np.radians(40)
+    dd = FIBA.three_radius + 0.4 + FIBA.foot_reach
+    u, v = lens_b.distort_pts([HG.court_to_image(Hb, 1.575 + dd * np.cos(th), 7.5 + dd * np.sin(th))])[0]
+    shots = tmp_path / "shots.csv"
+    with open(shots, "w", newline="", encoding="utf-8") as f:
+        wr = csv.DictWriter(f, fieldnames=["t_sec", "u", "v", "side", "zone", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.5, "u": f"{u:.1f}", "v": f"{v:.1f}", "side": "left", "zone": "", "team": "home"})
+    real = cli._FrameFitter.choose
+    T = np.array([[1, 0, 1.2], [0, 1, 0.0], [0, 0, 1]])  # 코트에서 1.2m 밀린 자리
+    calls = []
+
+    def wrong_on_shot(self, raw, cands):
+        calls.append(1)
+        best, info, members = real(self, raw, cands)
+        if len(calls) > 1 or best is None:
+            return best, info, members
+        bad = dict(best, H=best["H"] @ T, score=0.70)  # 슛 화면: 기준 화면 둘 다 같은 틀린 자리, 일치율 0.70
+        return bad, info, [dict(m, H=m["H"] @ T, score=0.70) for m in members]
+
+    monkeypatch.setattr(cli._FrameFitter, "choose", wrong_on_shot)
+    base = ["judge-shots", "--shots", str(shots), "--video", str(video), "--calib", calibs[0], "--calib", calibs[1],
+            "--no-graphics-mask", "--k-min", "-0.28", "--k-max", "-0.16", "--k-step", "0.06", "--no-motion", "--redo"]
+
+    def run(*extra):
+        calls.clear()
+        out = tmp_path / f"judged{len(list(tmp_path.glob('judged*')))}.csv"
+        cli.main(base + ["--out", str(out), *extra])
+        return list(csv.DictReader(open(out, encoding="utf-8")))[0], capsys.readouterr().out
+
+    r, txt = run()  # 기본(끔): 슛 화면 결과 그대로
+    assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "" and float(r["ff_score"]) == 0.7, txt
+    r, txt = run("--near-below", "0.8")
+    assert r["h_source"] == "frame-fit-near" and r["ff_near_why"] == "low_score", txt
+    assert r["ff_near_s"] == "-0.5" and r["ff_near_agree"] == "2" and r["ff_own_score"] == "0.7", txt
+    assert float(r["ff_own_gap_m"]) > 1.0 and float(r["ff_score"]) > 0.85, txt
+    assert r["points"] == "3" and abs(float(r["margin_m"]) - 0.4) < 0.12, txt
+    r, txt = run("--near-below", "0.6")  # 슛 화면 일치율이 기준 넘음 → 안 봄
+    assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "", txt
+    r, txt = run("--near-below", "0.8", "--near-s", "0.5", "--near-agree", "3")  # 옆 화면 둘뿐 → 셋이 못 모임
+    assert r["h_source"] == "frame-fit" and r["ff_near_why"] == "low_score_none", txt
 
 
 def test_calib_points_fits_view_from_clicked_landmarks(tmp_path, capsys):
