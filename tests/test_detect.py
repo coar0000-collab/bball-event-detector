@@ -155,7 +155,7 @@ def test_auto_foot_follows_ball_flight_back_to_shooter(tmp_path, capsys, monkeyp
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
     assert rows[0]["auto_why"] == "flight" and (float(rows[0]["u"]), float(rows[0]["v"])) == (115.0, 230.0), txt
     assert rows[0]["label_u"] == "118" and float(rows[0]["auto_err_px"]) == 3.6 and abs(float(rows[0]["auto_release_s"])) <= 0.1
-    assert int(rows[0]["auto_flight_pts"]) == 7 and int(rows[0]["auto_ball_pts"]) >= 11 and rows[0]["auto_people"] == "2"
+    assert int(rows[0]["auto_flight_pts"]) >= 7 and int(rows[0]["auto_ball_pts"]) >= 11 and rows[0]["auto_people"] == "2"
     assert rows[1]["u"] == "" and rows[1]["auto_why"] == "closeup", txt
     assert rows[2]["u"] == "" and rows[2]["auto_why"] == "no_flight/no_ball", txt
     assert rows[3].get("auto_why", "") == "" and rows[3]["zone"] == "FT"
@@ -222,8 +222,13 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
     bg = cv2.cvtColor(bg, cv2.COLOR_GRAY2BGR)
     video = tmp_path / "v.avi"
     w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (W, Hh))
+    white, navy = (240, 240, 240), (90, 40, 20)
     for i in range(40):
         f = bg.copy()
+        for p_, col in ((A2, white), (D2, navy)):  # 유니폼 가슴 색 (A2 홈 흰색, D2 어웨이 남색)
+            x0, y0, x1, y1 = p_.box
+            cv2.rectangle(f, (int(x0 + 0.2 * (x1 - x0)), int(y0 + 0.15 * (y1 - y0))),
+                          (int(x1 - 0.2 * (x1 - x0)), int(y0 + 0.5 * (y1 - y0))), col, -1)
         s = round(i / 10 - 1.0, 3)
         if 0.1 <= s <= 0.9:
             cv2.circle(f, tuple(int(round(v)) for v in ball3d(s)), 5, (0, 128, 255), -1)
@@ -269,6 +274,22 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
     assert (320, 320) in shapes  # 림 주변을 원본 해상도로 잘라 검출
     assert rows[1]["auto_why"] == "no_calib" and rows[1]["u"] == ""
 
+    # 팀 색: 같은 슛을 어웨이(남색) 득점이라고 하면 남색 D2 만 후보 → D2 (팀 색이 슈터 고르기를 바꾼다)
+    lab = lambda bgr: cv2.cvtColor(np.uint8([[bgr]]), cv2.COLOR_BGR2LAB)[0, 0].astype(float).tolist()
+    tc = tmp_path / "tc.json"
+    tc.write_text(json.dumps({"clusters": [lab(white), lab(navy), lab((128, 128, 128))], "teams": {"home": 0, "away": 1}}))
+    with open(shots, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.DictWriter(fh, fieldnames=["t_sec", "u", "v", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.0, "u": round(fu + 3, 1), "v": round(fv, 1), "team": "home"})
+        wr.writerow({"t_sec": 1.0, "u": round(fu + 3, 1), "v": round(fv, 1), "team": "away"})
+    cli.main(["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
+              "--calib-dir", str(cal), "--crop", "320", "--team-colors", str(tc), "--out", str(out)])
+    txt = capsys.readouterr().out
+    rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert rows[0]["auto_team_people"] == "1" and (float(rows[0]["u"]), float(rows[0]["v"])) == tuple(round(v, 1) for v in A2.foot), txt
+    assert rows[1]["auto_team_people"] == "1" and (float(rows[1]["u"]), float(rows[1]["v"])) == tuple(round(v, 1) for v in D2.foot), txt
+
 
 def HG_court(H, u, v):
     from gtt import homography as HG
@@ -297,3 +318,20 @@ def test_team_colour_repicks_scoring_team_candidate():
     assert "바꾼 슛 2개" in msg, msg
     assert all(e["res"]["shooter"] is e["me"] for e in entries)
     assert entries[0]["res"]["why"] == "flight3d_team" and entries[2]["res"]["why"] == "flight3d"
+
+
+def test_motion_balls_finds_moving_orange_blob_only():
+    """모델 없이: 이웃 화면과 달라진(움직인) 주황 덩어리만 공. 가만히 있는 주황 로고, 움직이는 회색 물체, 너무 큰 주황(유니폼)은 뺀다."""
+    prev = np.full((200, 300, 3), 90, np.uint8)
+    cv2.circle(prev, (250, 150), 5, (0, 128, 255), -1)  # 로고 (안 움직임)
+    cv2.circle(prev, (60, 60), 5, (0, 128, 255), -1)  # 공 이전 자리
+    cur = prev.copy()
+    cur[:] = 90
+    cv2.circle(cur, (250, 150), 5, (0, 128, 255), -1)
+    cv2.circle(cur, (90, 50), 5, (0, 128, 255), -1)  # 공 지금 자리
+    cv2.circle(cur, (150, 120), 5, (200, 200, 200), -1)  # 움직인 회색
+    cv2.rectangle(cur, (180, 20), (230, 90), (0, 100, 230), -1)  # 큰 주황 (유니폼)
+    got = DT.motion_balls(cur, cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY), r_range=(2.0, 10.0))
+    assert len(got) == 1 and np.allclose(got[0].center, (90, 50), atol=1.0), [g.center for g in got]
+    got = DT.motion_balls(cur, cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY), rect=(150, 0, 150, 200), r_range=(2.0, 10.0))
+    assert got == []  # 자르기 밖

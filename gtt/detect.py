@@ -292,3 +292,32 @@ def team_clusters(feats, k: int = 2, seed: int = 0):
     _, lab, cen = cv2.kmeans(X, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.1), 5,
                              cv2.KMEANS_PP_CENTERS)
     return lab.reshape(-1), cen
+
+
+def motion_balls(frame: np.ndarray, prev_gray: np.ndarray, rect=None, r_range=(2.0, 14.0), min_diff: int = 25,
+                 hue_max: int = 28, red_wrap: int = 172, min_sat: int = 90, min_val: int = 60, min_fill: float = 0.45,
+                 max_aspect: float = 2.5) -> list[Det]:
+    """모델 없이 움직이는 공 찾기: 이웃 화면(prev_gray, 화면 이동을 맞춰 이 화면 좌표로 옮긴 회색)과 밝기 차가 min_diff 넘고
+    농구공 색(색상 0~hue_max 또는 red_wrap 이상, 채도·밝기 하한)인 화소 덩어리 중 반지름(넓이로 잰 것)이 r_range 이고
+    꽉 찬(원·번진 원) 것. 날아가는 공은 작고(림 근처 KBA 720p 에서 반지름 4~6px) 모델이 자주 놓친다(실제 4판 112 중 40 이
+    공 길 못 맞춤). 반환 공 Det(점수 0.05) — 원본 화면 좌표. rect (x0, y0, w, h) 안만 본다."""
+    H, W = frame.shape[:2]
+    x0, y0, w, h = (0, 0, W, H) if rect is None else (int(v) for v in rect)
+    sub = frame[y0:y0 + h, x0:x0 + w]
+    g = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+    diff = cv2.absdiff(g, prev_gray[y0:y0 + h, x0:x0 + w]) > min_diff
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    col = ((hh <= hue_max) | (hh >= red_wrap)) & (ss >= min_sat) & (vv >= min_val)
+    m = ((diff & col) * 255).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    n, _, st, _ = cv2.connectedComponentsWithStats(m)
+    out = []
+    for x, y, bw, bh, area in st[1:]:
+        r = float(np.sqrt(area / np.pi))
+        if not r_range[0] <= r <= r_range[1]:
+            continue
+        if area / float(bw * bh) < min_fill or max(bw, bh) / max(1, min(bw, bh)) > max_aspect:
+            continue
+        out.append(Det(BALL, 0.05, (float(x + x0), float(y + y0), float(x + x0 + bw), float(y + y0 + bh))))
+    return out

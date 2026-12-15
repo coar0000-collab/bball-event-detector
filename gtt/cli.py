@@ -2187,8 +2187,13 @@ def _shot_geometry(calib_dir, t: float, shape, spec, margin: float = 1.0):
 
     rims3d = {side: (spec.rim_from_baseline if side == "left" else spec.length - spec.rim_from_baseline, spec.width / 2.0,
                      CAM.RIM_HEIGHT) for side in ("left", "right")}
+    ball_r = None  # 림 자리 공 반지름(px): 초점 거리 × 0.121m / 림 깊이
+    if cam is not None and rims:
+        P = CAM.proj_matrix(cam)
+        deps = [abs(float((P @ np.r_[rims3d[sd], 1.0])[2])) for sd, _ in rims]
+        ball_r = float(np.mean([cam.f * 0.121 / dp for dp in deps if dp > 1e-6])) if any(dp > 1e-6 for dp in deps) else None
     return {"rims": rims, "mid": (float(mid[0]), float(mid[1])), "on_court": on_court, "court_of": court_of, "cam": cam,
-            "lens": lens, "rims3d": rims3d}
+            "lens": lens, "rims3d": rims3d, "ball_r": ball_r}
 
 
 def _rim_crop(rim, mid, shape, size: int):
@@ -2200,7 +2205,7 @@ def _rim_crop(rim, mid, shape, size: int):
     return int(min(max(0, x0), w - cw)), int(min(max(0, y0), h - ch)), cw, ch
 
 
-def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None) -> dict:
+def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_of=None, team=None) -> dict:
     """슛 시각 t 의 슈터. 반환 {"shooter": Det|None, "why": 방법 또는 못 찾은 이유, "tau": 공이 손을 떠난 시각(t 기준 초),
     "info": 진단 열, "cands": 3D 후보(팀 색 고르기용), "labs": 코트 안 사람들 유니폼 색}.
     1) 날아가는 공: t-0.3 ~ t+flight_s 화면(--flight-step 간격)의 공 후보(신발·로고·그래픽·색 거름, DT.ball_candidates)를
@@ -2213,6 +2218,8 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None) -> di
        가른다 (실제 KBA 3판 2D 되짚기: 40px 넘게 틀린 32개 중 상대 팀 21).
     3) 3D 가 안 되면 2D 길을 --back 초까지 거꾸로 따라가 손 자리에 드는 사람(DT.release_shooter, 방법 flight).
     4) 공 길이 안 되면 --hold-fallback 일 때만 t 화면 한 장에서 공(거른 것)을 든 사람 (실제 KBA 2판: 8개 중 2개만 맞음).
+    공 후보는 모델 검출에 더해 움직이는 주황 덩어리(DT.motion_balls, --no-motion-balls 로 끔)도 쓴다.
+    team_of(유니폼 색 Lab → 팀 이름, --team-colors)가 있으면 득점 팀(team) 사람만 후보로 (실제 4판 틀린 25 중 15 가 상대 팀).
     진단: 공 후보 점 수(auto_ball_pts), 공 길에 든 점 수(auto_flight_pts), 슛 화면 사람 수(auto_people), 림을 지난 시각(auto_rim_s),
     3D 화면 오차(auto_3d_px)·공 빠르기(auto_speed_ms)·슈터 발 위 공 높이(auto_ball_z_m)·선에서 거리(auto_ray_perp_m)·
     림까지 바닥 거리(auto_rim_dist_m)·후보 수(auto_ray_cands)."""
@@ -2231,13 +2238,23 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None) -> di
         rims = geo["rims"]
         if rims and a.crop > 0:
             crops = [_rim_crop(q, geo["mid"], ref.shape, a.crop) for _, q in rims]
-    res = {"shooter": None, "why": "", "tau": None, "cands": [], "labs": [DT.torso_lab(ref, p) for p in people]}
+    labs = [DT.torso_lab(ref, p) for p in people]
+    n_team = ""
+    if team_of is not None and team:
+        keep = [i for i, lab in enumerate(labs) if lab is not None and team_of(lab) == team]
+        n_team = len(keep)
+        people, labs = [people[i] for i in keep], [labs[i] for i in keep]
+    res = {"shooter": None, "why": "", "tau": None, "cands": [], "labs": labs}
+    r_ball = geo.get("ball_r") if geo is not None else None
+    r_range = (max(1.5, 0.5 * r_ball), 2.0 * r_ball + 2) if r_ball else (2.0, 14.0)
 
-    def balls(f, dk_full=None):
+    def balls(f, dk_full=None, prev=None):
         if crops == [None]:
             dk = dk_full if dk_full is not None else det(f, conf=a.conf, ball_conf=a.ball_conf)
         else:
             dk = [d for c in crops for d in DT.detect_in(det, f, c, conf=a.conf, ball_conf=a.ball_conf)]
+        if prev is not None and not a.no_motion_balls:
+            dk = dk + [d for c in crops for d in DT.motion_balls(f, prev, c, r_range=r_range)]
         return DT.ball_candidates(dk, f, ignore)
 
     gref = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
@@ -2257,12 +2274,14 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None) -> di
             F = HG.pair_motion(g, gprev, orb=orb, matcher=matcher)
             if F is None:  # 화면 전환 — 이 방향은 여기까지
                 break
+            warped = cv2.warpPerspective(gprev, np.linalg.inv(F), (g.shape[1], g.shape[0]))
             M, gprev = M @ F, g
-            for b in balls(f):
+            for b in balls(f, prev=warped):
                 q = M @ np.array([b.center[0], b.center[1], 1.0])
                 pts.append((direction * step * k, q[0] / q[2], q[1] / q[2]))
     why = "no_flight" if not (geo is not None and not rims) else "no_rim_in_view"
-    info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people), "auto_rim_s": "", "auto_3d_px": "",
+    info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people), "auto_team_people": n_team,
+            "auto_rim_s": "", "auto_3d_px": "",
             "auto_speed_ms": "", "auto_ball_z_m": "", "auto_ray_perp_m": "", "auto_rim_dist_m": "", "auto_ray_cands": ""}
     res["info"] = info
     fit = None
@@ -2359,6 +2378,99 @@ def _team_pick(entries, min_share: float = 0.6, min_votes: int = 3):
     return summary + f" → 팀 색으로 바꾼 슛 {n_change}개"
 
 
+def _load_team_colors(path):
+    """team-colors JSON ({"clusters": [[L, a, b], ...], "teams": {"팀 이름": 묶음 번호}}) → 유니폼 색 Lab → 팀 이름(또는 None:
+    심판 등 이름 없는 묶음)."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    cen = np.array(d["clusters"], float)
+    name = {int(v): k for k, v in d.get("teams", {}).items()}
+    if len(name) < 2:
+        sys.exit(f"{path}: teams 에 두 팀 이름과 묶음 번호를 적어 주세요 (예: {{\"홈\": 0, \"어웨이\": 1}})")
+
+    def team_of(lab):
+        return name.get(int(np.argmin(np.linalg.norm(cen - np.asarray(lab, float), axis=1))))
+
+    return team_of
+
+
+def cmd_team_colors(a):
+    """경기 하나의 유니폼 색 묶음 만들기 (auto-foot --team-colors 용). 슛 시각 화면마다 코트 안 사람(YOLOX) 가슴 색(Lab)을
+    모아 --k 묶음(두 팀 + 심판)으로 나누고, 묶음마다 가슴 조각을 한 줄씩 붙인 그림(--sheet)과 JSON(--out)을 쓴다.
+    사람이 그림을 보고 JSON 의 teams 에 {"팀 이름(슛 CSV team 열 값)": 묶음 번호} 를 적는다 — 경기마다 한 번.
+    슛 CSV 에 사람이 찍은 발(u, v)이 있으면 발에서 가장 가까운 사람의 묶음을 팀별로 세어 참고로 보여 준다."""
+    from . import detect as DT
+    from . import scorecheck as SC
+
+    raw_v = Video(a.video)
+    ignore = _graphics_raw(raw_v, 0.0, raw_v.duration or 600.0, a.graphics_box, auto=not a.no_graphics_mask)
+    det = DT.Detector(a.model, size=a.size)
+    spec = _spec(a.spec)
+    labs, crops, near = [], [], []
+    for r in SC.read_csv(a.shots):
+        try:
+            t = float(r["t_sec"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if str(r.get("zone", "")).upper() == "FT":
+            continue
+        geo = _shot_geometry(a.calib_dir, t, (raw_v.height, raw_v.width), spec, margin=a.court_margin) if a.calib_dir else None
+        if a.calib_dir and geo is None:
+            continue
+        f = raw_v.frame_at(t)
+        people = [d for d in det(f, conf=a.conf, ball_conf=1.0) if d.cls == DT.PERSON]
+        if ignore is not None:
+            h, w = ignore.shape[:2]
+            people = [d for d in people if not ignore[min(h - 1, max(0, int(d.foot[1]))), min(w - 1, max(0, int(d.foot[0])))]]
+        if geo is not None:
+            people = [d for d in people if geo["on_court"](*d.foot)]
+        best, best_e = None, 40.0
+        for p in people:
+            lab = DT.torso_lab(f, p)
+            if lab is None:
+                continue
+            x0, y0, x1, y1 = p.box
+            hh = y1 - y0
+            crop = f[int(max(0, y0 + 0.15 * hh)):int(y0 + 0.5 * hh), int(max(0, x0)):int(x1)]
+            if crop.size == 0:
+                continue
+            labs.append(lab)
+            crops.append(cv2.resize(crop, (32, 40)))
+            try:
+                e = float(np.hypot(p.foot[0] - float(r["u"]), p.foot[1] - float(r["v"])))
+                if e < best_e:
+                    best, best_e = len(labs) - 1, e
+            except (KeyError, TypeError, ValueError):
+                pass
+        if best is not None:
+            near.append((best, r.get("team", "")))
+    if len(labs) < a.k:
+        sys.exit("사람이 너무 적습니다")
+    cl, cen = DT.team_clusters(labs, k=a.k)
+    rows_img = []
+    for k in range(a.k):
+        idx = [i for i in range(len(labs)) if cl[i] == k][:24]
+        row = np.full((44, 24 * 34 + 60, 3), 255, np.uint8)
+        cv2.putText(row, str(k), (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+        for j, i in enumerate(idx):
+            row[2:42, 60 + 34 * j:92 + 34 * j] = crops[i]
+        rows_img.append(row)
+    if a.sheet:
+        Path(a.sheet).parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(a.sheet, np.vstack(rows_img))
+    votes = {}
+    for i, team in near:
+        votes.setdefault(str(int(cl[i])), {}).setdefault(team, 0)
+        votes[str(int(cl[i]))][team] += 1
+    counts = [int((cl == k).sum()) for k in range(a.k)]
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(json.dumps({"clusters": np.asarray(cen, float).round(1).tolist(), "counts": counts, "teams": {},
+                                       "label_votes": votes}, ensure_ascii=False, indent=1), encoding="utf-8")
+    for k in range(a.k):
+        print(f"묶음 {k}: {counts[k]}명, 가슴 색 Lab {np.asarray(cen[k]).round(0).tolist()}"
+              + (f", 사람이 찍은 발의 사람 팀별 {votes.get(str(k))}" if votes.get(str(k)) else ""))
+    print(f"저장: {a.out}" + (f", 그림 {a.sheet}" if a.sheet else "") + " — teams 에 {\"팀 이름\": 묶음 번호} 를 적어 주세요")
+
+
 def cmd_auto_foot(a):
     """슛마다 슈터를 자동으로 골라(YOLOX ONNX 사람·공, CPU) 발 자리(박스 아래 가운데)를 찍는다 (_auto_shooter, --team-color 면
     득점 팀 유니폼 색으로 다시 고름 _team_pick).
@@ -2375,6 +2487,7 @@ def cmd_auto_foot(a):
     orb, matcher = HG.make_orb(), cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     rows = SC.read_csv(a.shots)
     spec = _spec(a.spec)
+    team_of = _load_team_colors(a.team_colors) if a.team_colors else None
     img_dir = Path(a.img_dir) if a.img_dir else None
     if img_dir is not None:
         img_dir.mkdir(parents=True, exist_ok=True)
@@ -2398,7 +2511,7 @@ def cmd_auto_foot(a):
         if a.calib_dir and geo is None:  # judge-shots 도 코트를 못 맞춘 화면(클로즈업·전환) — 판정도 못 하므로 찍지 않음
             res = {"shooter": None, "why": "no_calib", "tau": None, "info": {}, "cands": [], "labs": []}
         else:
-            res = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher, geo)
+            res = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher, geo, team_of=team_of, team=r.get("team", ""))
         entries.append({"r": r, "r2": r2, "t": t, "geo": geo, "res": res, "team": r.get("team", ""), "sec": time.time() - t0})
         s0 = res["shooter"]
         print(f"{r.get('time') or t} {r.get('team', '')}: " + (f"{res['why']}" if s0 is not None else f"못 찾음 ({res['why']})")
@@ -3206,6 +3319,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--court-margin", type=float, default=1.0, help="--calib-dir: 발이 코트 밖 이 m 넘는 사람은 슈터 후보에서 뺌")
     q.add_argument("--hold-fallback", action="store_true", help="공 길을 못 맞추면 슛 화면 한 장에서 공 든 사람 (정확도 낮음)")
     q.add_argument("--fit3d-px", type=float, default=8.0, help="--calib-dir: 3D 공 길(림·중력) 화면 오차가 이 px 안이면 3D 로 슈터 고름")
+    q.add_argument("--team-colors", default=None, help="team-colors JSON (teams 를 채운 것): 득점 팀(team 열) 유니폼 색인 사람만 후보")
+    q.add_argument("--no-motion-balls", action="store_true", help="움직이는 주황 덩어리(모델 없이)를 공 후보로 더하지 않음")
     q.add_argument("--max-speed", type=float, default=13.0,
                    help="--calib-dir: 3D 공 길의 림에서 빠르기 상한 m/s (실제 슛 3~9, KBA 가짜 길 46·67)")
     q.add_argument("--back", type=float, default=0.6, help="2D 공 길을 처음 잡힌 때부터 거꾸로 몇 초까지 따라갈지")
@@ -3216,6 +3331,21 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--no-graphics-mask", action="store_true")
     q.add_argument("--img-dir", default=None, help="슛마다 검출 박스·자동 발(노랑)·사람이 찍은 발(빨강) 그림")
     q.add_argument("--out", default="out/shots_auto_foot.csv")
+
+    q = add("team-colors", cmd_team_colors, "경기 하나의 유니폼 색 묶음 (auto-foot --team-colors 용, 그림 보고 teams 에 팀 이름 적기)")
+    q.add_argument("--shots", required=True)
+    q.add_argument("--video", required=True)
+    q.add_argument("--model", required=True)
+    q.add_argument("--size", type=int, default=640)
+    q.add_argument("--conf", type=float, default=0.3)
+    q.add_argument("--calib-dir", default=None, help="있으면 코트 안 사람만 (judge-shots --img-dir)")
+    q.add_argument("--spec", default="FIBA", help=SPEC_HELP)
+    q.add_argument("--court-margin", type=float, default=1.0)
+    q.add_argument("--k", type=int, default=3, help="묶음 수 (두 팀 + 심판)")
+    q.add_argument("--graphics-box", action="append", default=None)
+    q.add_argument("--no-graphics-mask", action="store_true")
+    q.add_argument("--sheet", default=None, help="묶음마다 가슴 조각을 붙인 그림")
+    q.add_argument("--out", default="out/team_colors.json")
 
     q = add("hidden-lines", cmd_hidden_lines, "캘리브레이션 화면에서 늘 안 보이는 코트 라인 자리를 찾아 규격 JSON 의 hidden 으로 저장")
     q.add_argument("--video", required=True)
