@@ -64,3 +64,52 @@ def test_clock_track_and_ft_guess(tmp_path, capsys):
     assert [r["clock_at_shot"] for r in got] == ["R", "S", "S", "R"], txt
     assert "맞음 4/4" in txt
     assert len(got[0]["clock_seq"]) == 36 and got[1]["clock_seq"][30 - 4] == "S"
+
+
+def test_made_moment_from_shot_clock_stop_while_game_clock_runs():
+    """공이 들어가면 샷클록이 바뀌고 서지만 경기 시계는 간다: 점수판 변화(t_event) 앞에서 가장 늦은 '경기 R, 샷클록 R→S'."""
+    from gtt import clock as CK
+
+    ts = np.arange(0.0, 60.0, 0.5)
+    game = np.array(["R"] * len(ts))
+    shot = np.array(["R"] * len(ts))
+    shot[(ts >= 21.0) & (ts < 24.0)] = "S"  # 20초에 들어감 → 21초부터 S (1초 앞 화면과 비교), 24초 스로인
+    shot[(ts >= 41.0) & (ts < 45.0)] = "S"  # 40초 파울: 둘 다 멈춤
+    game[(ts >= 41.0) & (ts < 45.0)] = "S"
+    f = CK.made_moment(ts, game, ts, shot, t_event=25.0)
+    assert f["made_how"] == "game_run" and f["made_t"] == 20.0 and f["made_lag"] == 5.0
+    # 둘 다 멈춘 것뿐이면 그것 (4쿼터 마지막 2분)
+    f = CK.made_moment(ts, game, ts, shot, t_event=46.0, max_lag=8.0)
+    assert f["made_how"] == "both_stop" and f["made_t"] == 40.0
+    # 창 안에 없으면 비움
+    assert CK.made_moment(ts, game, ts, shot, t_event=10.0)["made_how"] == "none"
+
+
+def test_shot_moment_cli(tmp_path, capsys):
+    """shot-moment: 야투 득점마다 들어간 순간·슛 시각(들어간 순간 - 1초), 자유투 줄은 건너뜀, 사람이 찍은 슛 시각과 차이."""
+    import csv
+
+    from gtt import cli
+
+    ts = np.arange(0.0, 60.0, 0.5)
+    shot = ["S" if 21.0 <= t < 24.0 else "R" for t in ts]
+    for name, st in (("g.csv", ["R"] * len(ts)), ("s.csv", shot)):
+        with open(tmp_path / name, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=["t_sec", "state"])
+            w.writeheader()
+            for t, s in zip(ts, st):
+                w.writerow({"t_sec": t, "state": s})
+    with open(tmp_path / "ev.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["t_event", "ft_guess", "t_sec"])
+        w.writeheader()
+        w.writerow({"t_event": 25.0, "ft_guess": "FG", "t_sec": 18.8})
+        w.writerow({"t_event": 50.0, "ft_guess": "FT", "t_sec": ""})
+    out = tmp_path / "o.csv"
+    cli.main(["shot-moment", "--game-clock", str(tmp_path / "g.csv"), "--shot-clock", str(tmp_path / "s.csv"),
+              "--events", str(tmp_path / "ev.csv"), "--time-col", "t_event", "--ft-col", "ft_guess", "--label-col", "t_sec",
+              "--out", str(out)])
+    txt = capsys.readouterr().out
+    rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert float(rows[0]["made_t"]) == 20.0 and float(rows[0]["shot_t"]) == 19.0 and float(rows[0]["shot_t_err"]) == 0.2, txt
+    assert rows[1].get("made_t", "") == ""
+    assert "0.5초 안 1/1" in txt

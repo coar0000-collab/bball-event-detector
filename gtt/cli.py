@@ -251,6 +251,42 @@ def cmd_ft_guess(a):
                 print(f"  틀림 {r.get(a.time_col)} {r.get('team', '')}: 라벨 {r['ft_label']} 추정 {r['ft_guess']}  {r['clock_seq']}")
 
 
+def cmd_shot_moment(a):
+    """야투 득점마다 공이 들어간 순간을 샷클록으로 짐작한다 (clock.made_moment, 숫자는 안 읽음): 샷클록 칸 clock-track(--roi 를
+    샷클록 칸으로)과 경기 시계 clock-track 에서 '경기 시계 감, 샷클록 감 → 멈춤'. 슛 시각(공이 손을 떠난 때) 짐작 shot_t =
+    made_t - --flight-s. 자유투(--ft-col 이 FT)는 건너뛴다. --label-col(사람이 찍은 슛 시각)이 있으면 차이를 낸다."""
+    from . import clock as CK
+    from . import scorecheck as SC
+
+    tg, sg = CK.load(a.game_clock)
+    tsc, ssc = CK.load(a.shot_clock)
+    out, diffs, how = [], [], {}
+    for r in SC.read_csv(a.events):
+        r2 = dict(r)
+        out.append(r2)
+        try:
+            te = float(r[a.time_col])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a.ft_col and str(r.get(a.ft_col, "")).upper() == "FT":
+            continue
+        f = CK.made_moment(tg, sg, tsc, ssc, te, min_lag=a.min_lag, max_lag=a.max_lag, gap=a.gap)
+        r2.update(f)
+        r2["shot_t"] = "" if f["made_t"] == "" else round(f["made_t"] - a.flight_s, 2)
+        how[f["made_how"]] = how.get(f["made_how"], 0) + 1
+        if a.label_col and r.get(a.label_col, "") not in ("", None) and f["made_t"] != "":
+            d = float(r2["shot_t"]) - float(r[a.label_col])
+            r2["shot_t_err"] = round(d, 2)
+            diffs.append(d)
+    _write_csv(a.out, out)
+    msg = f"저장: {a.out} (" + ", ".join(f"{k} {v}" for k, v in sorted(how.items()))
+    if diffs:
+        d = np.array(diffs)
+        msg += (f"; 사람이 찍은 슛 시각과 차이 중앙값 {np.median(d):+.2f}초, |차이| 0.5초 안 {int((abs(d) <= 0.5).sum())}/{len(d)}, "
+                f"1초 안 {int((abs(d) <= 1.0).sum())}/{len(d)}, 3초 넘음 {int((abs(d) > 3).sum())}")
+    print(msg + ")")
+
+
 # ---------------------------------------------------------------- calibrate
 def cmd_calibrate(a):
     spec = _spec(a.spec)
@@ -3142,6 +3178,19 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--start", type=float, default=0.0)
     q.add_argument("--end", type=float, default=None)
     q.add_argument("--out", default="out/clock.csv")
+
+    q = add("shot-moment", cmd_shot_moment, "야투 득점마다 공이 들어간 순간·슛 시각 짐작 (샷클록 감→멈춤, 경기 시계는 감)")
+    q.add_argument("--game-clock", required=True, help="경기 시계 칸 clock-track CSV")
+    q.add_argument("--shot-clock", required=True, help="샷클록 칸 clock-track CSV (clock-track --roi 샷클록 칸)")
+    q.add_argument("--events", required=True, help="득점 CSV (점수판이 바뀐 시각 열)")
+    q.add_argument("--time-col", default="t_sec", help="점수판이 바뀐 시각 열")
+    q.add_argument("--ft-col", default=None, help="이 열이 FT 인 줄은 건너뜀 (예: ft_guess 또는 zone)")
+    q.add_argument("--label-col", default=None, help="사람이 찍은 슛 시각 열 (있으면 차이)")
+    q.add_argument("--min-lag", type=float, default=2.0, help="점수판은 들어간 뒤 최소 몇 초 늦게 바뀌나 (KBA 2.9)")
+    q.add_argument("--max-lag", type=float, default=25.0, help="최대 (KBA 24.6)")
+    q.add_argument("--gap", type=float, default=1.0, help="clock-track --gap 과 같게")
+    q.add_argument("--flight-s", type=float, default=1.0, help="슛 시각 = 들어간 순간 - 이 초 (KBA 공이 림까지 중앙값 1.0~1.1)")
+    q.add_argument("--out", default="out/shot_moment.csv")
 
     q = add("ft-guess", cmd_ft_guess, "득점마다 경기 시계로 자유투/야투 가르기 (점수 차 안 봄)")
     q.add_argument("--clock", required=True, help="clock-track 결과 CSV")

@@ -9,6 +9,7 @@
 | 스코어버그 점수 인식 | `scorebug-setup` → `scorebug-learn` → `scorebug-read` | `out/score_events.csv` (언제, 어느 팀이 +1/+2/+3) |
 | 자유투 가르기 (점수 안 봄) | `clock-track` → `ft-guess` | 득점마다 경기 시계가 멈췄는지 → ft_guess FT/FG |
 | 팀 유니폼 색 묶음 | `team-colors` | 경기마다 한 번, 가슴 색 묶음 그림을 보고 팀 이름 적기 → auto-foot --team-colors |
+| 슛 순간 짐작 | `shot-moment` | 샷클록 칸이 감→멈춤(경기 시계는 감) = 공이 들어간 순간, 점수판 변화 앞 2~25초에서 가장 늦은 것 |
 | 슛 발 위치 자동 | `auto-foot` | 림으로 날아가는 공 길을 거꾸로 따라가 공이 손을 떠난 사람(YOLOX ONNX, CPU)의 발 자리 → judge-shots 에 그대로 |
 | 코트 라인 캘리브레이션 | `calibrate` | `configs/calib.json` (화면 ↔ 코트 좌표 변환) |
 | 팬·줌 카메라 추적 | `track-court` | `out/court_track.npz` (프레임별 코트 변환) |
@@ -260,3 +261,6 @@ gtt compare --records "data/D3 기록지_1R-11R.xlsx" --game D101,D102,D103 \
 2. `click-shots`로 3경기 정도 슛 위치를 쌓아, 공·림 검출 모델(YOLO 계열) 학습 데이터로 사용
 3. 스코어버그 점수 변화 시각 근처에서 공이 림을 통과하는 장면을 자동으로 찾아 슛 위치를 자동 제안
 4. 스코어버그 점수 변화로 찾은 성공 슛 시각을 click-shots에 미리 띄워, 클릭할 장면으로 바로 이동
+
+**슛 순간 짐작 (`gtt shot-moment`).** 점수판은 실제 득점보다 늦게(KBA: 림 통과 뒤 2.9~24.6초, 중앙값 4~5초) 바뀌어 슛 시각으로 쓸 수 없습니다. 공이 들어가면 샷클록을 24 로 되돌리고 스로인을 코트 안 선수가 만질 때까지 세워 두는데, 경기 시계는 (4쿼터 마지막 2분 말고는) 계속 갑니다. 그래서 `gtt clock-track --roi <샷클록 칸>` 으로 샷클록 칸의 감·멈춤을 기록하고, `gtt shot-moment --game-clock G --shot-clock S --events E --time-col t_event --ft-col ft_guess` 가 득점마다 점수판 변화 앞 `--min-lag`~`--max-lag` 초에서 가장 늦은 '경기 시계 감, 샷클록 감 → 멈춤' 을 들어간 순간(made_t)으로, made_t − `--flight-s`(1초)를 슛 시각(shot_t)으로 적습니다. 숫자는 읽지 않습니다.
+
