@@ -2153,7 +2153,8 @@ def cmd_judge_shots(a):
 
 
 def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher):
-    """슛 시각 t 의 슈터 (Det, 방법, 공이 손을 떠난 시각 t 기준 초) 또는 (None, 이유, None).
+    """슛 시각 t 의 슈터 (Det, 방법, 공이 손을 떠난 시각 t 기준 초, 진단) 또는 (None, 이유, None, 진단).
+    진단: 공 후보 점 수(auto_ball_pts), 공 길에 든 점 수(auto_flight_pts), 슛 화면 사람 수(auto_people).
     1) 날아가는 공: t-0.3 ~ t+flight_s 화면(--flight-step 간격)의 공 후보(신발·로고·그래픽·색 거름, DT.ball_candidates)를
        화면 이동(특징점, 이웃 화면끼리 이어 붙임 — 카메라가 공을 따라 돌아도)으로 t 화면 좌표에 옮겨 2차 곡선 길을 맞추고
        (DT.flight_fit), 그 길을 거꾸로 따라가 공이 손을 떠난 사람(DT.release_shooter).
@@ -2189,17 +2190,19 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher):
                 q = M @ np.array([b.center[0], b.center[1], 1.0])
                 pts.append((direction * step * k, q[0] / q[2], q[1] / q[2]))
     why = "no_flight"
+    info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people)}
     fit = DT.flight_fit(pts, tol=a.flight_tol)
     if fit is not None:
         cx, cy, inl = fit
+        info["auto_flight_pts"] = len(inl)
         shooter, tau = DT.release_shooter(people, cx, cy, min(pts[i][0] for i in inl))
         if shooter is not None:
-            return shooter, "flight", round(tau, 2)
+            return shooter, "flight", round(tau, 2), info
         why = "flight_no_person"
     shooter, _, why0 = DT.pick_shooter(people + DT.ball_candidates(dets_ref, ref, ignore))
     if shooter is not None:
-        return shooter, "ball_in_box", 0.0
-    return None, f"{why}/{why0}", None
+        return shooter, "ball_in_box", 0.0, info
+    return None, f"{why}/{why0}", None, info
 
 
 def cmd_auto_foot(a):
@@ -2235,7 +2238,8 @@ def cmd_auto_foot(a):
         r2["label_u"], r2["label_v"] = r.get("u", ""), r.get("v", "")
         if "foot_point" in r:  # 자동 발은 박스 아래 가운데(두 발 사이)라 발끝 표시는 원래 라벨 것
             r2["label_foot_point"], r2["foot_point"] = r.get("foot_point", ""), "mid"
-        shooter, why, tau = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher)
+        shooter, why, tau, info = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher)
+        r2.update(info)
         if shooter is not None and (shooter.box[3] - shooter.box[1]) > a.max_h * raw_v.height:
             shooter, why = None, "closeup"
         how[why] = how.get(why, 0) + 1

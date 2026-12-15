@@ -155,6 +155,7 @@ def test_auto_foot_follows_ball_flight_back_to_shooter(tmp_path, capsys, monkeyp
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
     assert rows[0]["auto_why"] == "flight" and (float(rows[0]["u"]), float(rows[0]["v"])) == (115.0, 230.0), txt
     assert rows[0]["label_u"] == "118" and float(rows[0]["auto_err_px"]) == 3.6 and abs(float(rows[0]["auto_release_s"])) <= 0.1
+    assert int(rows[0]["auto_flight_pts"]) == 7 and int(rows[0]["auto_ball_pts"]) >= 11 and rows[0]["auto_people"] == "2"
     assert rows[1]["u"] == "" and rows[1]["auto_why"] == "closeup", txt
     assert rows[2]["u"] == "" and rows[2]["auto_why"] == "no_flight/no_ball", txt
     assert rows[3].get("auto_why", "") == "" and rows[3]["zone"] == "FT"
