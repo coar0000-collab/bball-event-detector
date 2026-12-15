@@ -52,41 +52,110 @@ def test_pick_shooter_holds_ball():
     assert DT.pick_shooter([a, b, ball_up], ignore=ign)[0] is None
 
 
-def test_auto_foot_replaces_labelled_foot(tmp_path, capsys, monkeypatch):
-    """슛 시각 화면에서 슈터 발을 찍어 u, v 를 바꾸고 원래 값은 label_u/v, 차이는 auto_err_px. 못 찾으면 옆 화면, 그래도 없으면 빈칸."""
-    video = tmp_path / "v.avi"
-    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (640, 360))
-    for _ in range(30):
-        w.write(np.full((360, 640, 3), 90, np.uint8))
+def _flight(s):
+    """시험용 공 길: s=0 에 (125, 140)에서 떠나 s=0.8 에 림 (500, 100)."""
+    return 125 + 468.75 * s, 140 - 290 * s + 300 * s * s
+
+
+A = DT.Det(DT.PERSON, 0.8, (100, 150, 130, 230))  # 슈터
+B = DT.Det(DT.PERSON, 0.8, (150, 140, 180, 220))  # 슈터 앞에서 손을 뻗은 수비
+
+
+def test_ball_candidates_drop_shoes_graphics_and_off_colour():
+    """공 검출 중 신발(사람 박스 아래 30%), 방송 그래픽 자리, 농구공 색(주황·갈색)이 아닌 것(로고·흰 신발)은 뺀다."""
+    frame = np.full((360, 640, 3), 90, np.uint8)
+    orange, white = (0, 128, 255), (255, 255, 255)
+    for (x, y), col in (((300, 100), orange), ((400, 100), white), ((120, 190), orange), ((500, 300), orange)):
+        cv2.circle(frame, (x, y), 6, col, -1)
+    p = DT.Det(DT.PERSON, 0.9, (100, 100, 140, 200))
+    balls = [DT.Det(DT.BALL, 0.2, (x - 6, y - 6, x + 6, y + 6)) for x, y in ((300, 100), (400, 100), (120, 190), (500, 300))]
+    ign = np.zeros((360, 640), bool)
+    ign[290:310, 490:510] = True
+    got = DT.ball_candidates([p] + balls, frame, ign)
+    assert [b.center for b in got] == [(300, 100)]
+    assert len(DT.ball_candidates([p] + balls, frame, None, color=False)) == 3  # 색을 안 보면 흰 것도, 그래픽 자리도 남음
+
+
+def test_flight_fit_and_release_shooter_behind_defender():
+    """흩어진 공 후보(엉뚱한 점 섞임)에서 날아가는 공 길을 맞추고, 길을 거꾸로 따라가 공이 손을 떠난 사람을 고른다.
+    손을 뻗은 수비가 먼저 걸려도 그 뒤 이어서 걸리는 슈터가 답 (gap=0 이면 수비에서 멈춰 틀림)."""
+    rng = np.random.default_rng(1)
+    pts = [(s, *(np.array(_flight(s)) + rng.uniform(-1, 1, 2))) for s in np.arange(0.2, 0.85, 0.1)]
+    pts += [(s, 400.0, 300.0) for s in (0.0, 0.3, 0.6, 1.0)]  # 로고처럼 가만히 있는 것
+    pts += [(s, 500.0, 100 + 60 * (s - 0.8) / 0.1) for s in (0.9, 1.0, 1.1, 1.2)]  # 그물 지나 떨어지는 공
+    cx, cy, inl = DT.flight_fit(pts)
+    assert len(inl) == 7 and abs(cy[0] - 300) < 15 and abs(cx[1] - 468.75) < 15
+    t_first = min(pts[i][0] for i in inl)
+    shooter, tau = DT.release_shooter([A, B], cx, cy, t_first)
+    assert shooter is A and abs(tau) <= 0.05
+    assert DT.release_shooter([A, B], cx, cy, t_first, gap=0.0)[0] is B
+    assert DT.flight_fit([(s, 400.0, 300.0) for s in (0.0, 0.1, 0.2, 0.3, 0.4)]) is None  # 안 움직이면 공 길 아님
+
+
+def _scene_video(path):
+    """10fps 6초. 0~3초: 슈터 A·수비 B, 1.0초 슛 공이 1.2~1.8초 날아가 림, 1.9~2.2초 떨어짐. 3~4.5초: 클로즈업(큰 사람이
+    공을 듦). 4.5초~: 공 없음. 장면은 왼쪽 위 칸 밝기로 표시, 배경은 특징점이 잡히는 고정 무늬(카메라 고정)."""
+    rng = np.random.default_rng(0)
+    bg = cv2.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8), (640, 360), interpolation=cv2.INTER_NEAREST)
+    bg = cv2.cvtColor(bg, cv2.COLOR_GRAY2BGR)
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (640, 360))
+    for i in range(60):
+        t = i / 10
+        f = bg.copy()
+        scene = 0 if t < 3.0 else (1 if t < 4.5 else 2)
+        f[:16, :16] = (0, 128, 255)[scene]
+        s = round(t - 1.0, 3)
+        if 0.2 <= s <= 0.8:
+            cv2.circle(f, tuple(int(round(v)) for v in _flight(s)), 6, (0, 128, 255), -1)
+        elif 0.9 <= s <= 1.2:
+            cv2.circle(f, (500, int(round(100 + 60 * (s - 0.8) / 0.1))), 6, (0, 128, 255), -1)
+        if scene == 1:
+            cv2.circle(f, (265, 60), 8, (0, 128, 255), -1)
+        w.write(f)
     w.release()
-    shooter = DT.Det(DT.PERSON, 0.8, (100, 100, 140, 200))
-    ball = DT.Det(DT.BALL, 0.3, (112, 80, 122, 90))
-    calls = []
 
-    class FakeDet:
-        def __init__(self, path, size=640):
-            pass
 
-        def __call__(self, img, conf=0.3, ball_conf=0.1):
-            calls.append(1)
-            # 첫 슛: 슛 시각 화면엔 공이 안 보이고 옆 화면에서 보임. 둘째 슛: 끝내 공 없음
-            return [shooter] if len(calls) in (1,) or len(calls) >= 3 else [shooter, ball]
+class _SceneDet:
+    """가짜 검출기: 공 = 화면의 주황 덩어리, 사람 = 장면 표시에 따라."""
 
-    monkeypatch.setattr(DT, "Detector", FakeDet)
+    def __init__(self, path, size=640):
+        pass
+
+    def __call__(self, img, conf=0.3, ball_conf=0.1):
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, (5, 120, 120), (25, 255, 255))
+        m[:20, :20] = 0
+        n, _, st, _ = cv2.connectedComponentsWithStats(m)
+        out = [DT.Det(DT.BALL, 0.2, (float(x), float(y), float(x + bw), float(y + bh)))
+               for x, y, bw, bh, area in st[1:] if area >= 20]
+        g = float(img[2:14, 2:14].mean())
+        if 60 <= g <= 190:
+            return out + [DT.Det(DT.PERSON, 0.9, (200, 40, 330, 330))]
+        return out + [A, B]
+
+
+def test_auto_foot_follows_ball_flight_back_to_shooter(tmp_path, capsys, monkeypatch):
+    """날아가는 공의 길을 거꾸로 따라가 슈터(수비 아님)의 발을 u, v 로, 원래 값은 label_u/v, 차이는 auto_err_px.
+    클로즈업(슈터 박스가 화면 높이의 0.4 넘음)·공 없음은 빈칸과 이유, 영상 끝을 넘는 슛도 멈추지 않는다."""
+    video = tmp_path / "v.avi"
+    _scene_video(video)
+    monkeypatch.setattr(DT, "Detector", _SceneDet)
     shots = tmp_path / "shots.csv"
     with open(shots, "w", newline="", encoding="utf-8") as f:
         wr = csv.DictWriter(f, fieldnames=["t_sec", "u", "v", "team", "zone"])
         wr.writeheader()
-        wr.writerow({"t_sec": 1.0, "u": 123, "v": 196, "team": "home", "zone": ""})
-        wr.writerow({"t_sec": 2.0, "u": 300, "v": 200, "team": "away", "zone": ""})
-        wr.writerow({"t_sec": 2.5, "u": "", "v": "", "team": "away", "zone": "FT"})
+        wr.writerow({"t_sec": 1.0, "u": 118, "v": 228, "team": "home", "zone": ""})
+        wr.writerow({"t_sec": 3.2, "u": 260, "v": 330, "team": "away", "zone": ""})
+        wr.writerow({"t_sec": 5.0, "u": 300, "v": 200, "team": "away", "zone": ""})
+        wr.writerow({"t_sec": 5.5, "u": "", "v": "", "team": "away", "zone": "FT"})
     out = tmp_path / "auto.csv"
     cli.main(["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
-              "--search-s", "0.2", "--skip-ft", "--out", str(out)])
+              "--skip-ft", "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
-    assert float(rows[0]["u"]) == 120.0 and float(rows[0]["v"]) == 200.0 and rows[0]["label_u"] == "123", txt
-    assert rows[0]["auto_dt"] == "-0.1" and float(rows[0]["auto_err_px"]) == 5.0, txt
-    assert rows[1]["u"] == "" and rows[1]["auto_why"] == "no_ball", txt
-    assert rows[2].get("auto_why", "") == "" and rows[2]["zone"] == "FT"
-    assert "찾음 1/2" in txt
+    assert rows[0]["auto_why"] == "flight" and (float(rows[0]["u"]), float(rows[0]["v"])) == (115.0, 230.0), txt
+    assert rows[0]["label_u"] == "118" and float(rows[0]["auto_err_px"]) == 3.6 and abs(float(rows[0]["auto_release_s"])) <= 0.1
+    assert rows[1]["u"] == "" and rows[1]["auto_why"] == "closeup", txt
+    assert rows[2]["u"] == "" and rows[2]["auto_why"] == "no_flight/no_ball", txt
+    assert rows[3].get("auto_why", "") == "" and rows[3]["zone"] == "FT"
+    assert "찾음 1/3" in txt
