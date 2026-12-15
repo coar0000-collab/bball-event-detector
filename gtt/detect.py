@@ -108,9 +108,10 @@ def pick_shooter(dets: list[Det], ignore=None, reach: float = 0.35) -> tuple[Det
     return None, balls[0], "ball_free"
 
 
-def ball_like(frame: np.ndarray, d: Det, hue=(3, 28), min_sat: int = 60, min_val: int = 40) -> bool:
-    """공 박스 가운데(60%)의 색이 농구공(주황·갈색)인지: HSV 중앙값 색상 hue 범위, 채도·밝기 하한.
-    실제 KBA: 공으로 잡힌 것 29개 중 신발 10(형광·빨강·흰색)·로고 4 였다."""
+def ball_like(frame: np.ndarray, d: Det, hue=(0, 28), min_sat: int = 60, min_val: int = 40, red_wrap: int = 172) -> bool:
+    """공 박스 가운데(60%)의 색이 농구공(주황·갈색)인지: HSV 중앙값 색상 hue 범위(또는 red_wrap 이상 — 붉은 쪽이 180 에서
+    0 으로 넘어감), 채도·밝기 하한. 실제 KBA: 공으로 잡힌 것 29개 중 신발 10(형광·빨강·흰색)·로고 4 였고,
+    점수 0.3 넘는 진짜 공 33개 중 5개가 색상 0~3 이었다(그래서 하한 0)."""
     x0, y0, x1, y1 = d.box
     cx, cy, hw, hh = (x0 + x1) / 2, (y0 + y1) / 2, 0.3 * (x1 - x0), 0.3 * (y1 - y0)
     h, w = frame.shape[:2]
@@ -120,7 +121,20 @@ def ball_like(frame: np.ndarray, d: Det, hue=(3, 28), min_sat: int = 60, min_val
         return False
     hsv = cv2.cvtColor(frame[b0:b1, a0:a1], cv2.COLOR_BGR2HSV).reshape(-1, 3)
     mh, ms, mv = np.median(hsv, axis=0)
-    return bool(hue[0] <= mh <= hue[1] and ms >= min_sat and mv >= min_val)
+    return bool((hue[0] <= mh <= hue[1] or mh >= red_wrap) and ms >= min_sat and mv >= min_val)
+
+
+def detect_in(det, frame: np.ndarray, rect=None, conf: float = 0.3, ball_conf: float = 0.1) -> list[Det]:
+    """frame 의 rect (x0, y0, w, h) 부분만 원본 해상도로 검출해 원본 화면 좌표로. 모델 입력(640)보다 큰 화면을 통째로 넣으면
+    줄어들어 공이 5px 남짓이 된다(실제 KBA 1280x720 → 640: 공을 거의 못 잡음). rect None 이면 화면 전체."""
+    if rect is None:
+        return det(frame, conf=conf, ball_conf=ball_conf)
+    x0, y0, w, h = (int(v) for v in rect)
+    out = []
+    for d in det(frame[y0:y0 + h, x0:x0 + w], conf=conf, ball_conf=ball_conf):
+        b = d.box
+        out.append(Det(d.cls, d.score, (b[0] + x0, b[1] + y0, b[2] + x0, b[3] + y0)))
+    return out
 
 
 def ball_candidates(dets: list[Det], frame: np.ndarray | None = None, ignore=None, shoe: float = 0.7,
@@ -142,10 +156,28 @@ def ball_candidates(dets: list[Det], frame: np.ndarray | None = None, ignore=Non
     return out
 
 
-def flight_fit(pts, tol: float = 10.0, min_pts: int = 4, acc=(20.0, 3000.0), tries: int = 400, seed: int = 0):
+def pass_time(cx, cy, pt, t0: float, t1: float, n: int = 200) -> tuple[float, float]:
+    """공 길이 t0~t1 사이에서 화면 점 pt(림 등)에 가장 가까이 가는 (시각, 거리 px)."""
+    tt = np.linspace(t0, t1, n)
+    d = np.hypot(np.polyval(cx, tt) - pt[0], np.polyval(cy, tt) - pt[1])
+    i = int(np.argmin(d))
+    return float(tt[i]), float(d[i])
+
+
+def flight_fit(pts, tol: float = 10.0, min_pts: int = 4, acc=(20.0, 3000.0), tries: int = 400, seed: int = 0,
+               through=None, through_tol: float = 20.0, after: float = 0.5):
     """공 후보 (t, x, y) 들(같은 화면 좌표로 옮긴 것)에서 날아가는 공의 길: x, y 를 t 의 2차식으로(원근·카메라 기울기 포함),
     y 가속(화면 아래로 +)이 acc 범위. 세 점씩 골라(RANSAC) tol px 안에 드는 서로 다른 시각이 가장 많은 것.
+    through(화면 점들, 예: 림) 를 주면 길이 마지막 점 뒤 after 초 안에 그중 하나를 through_tol px 안으로 지나는 것만 —
+    들어간 슛의 공은 림을 지난다(패스·튄 공·우연히 맞은 가짜 길 거르기).
     반환 (x 계수, y 계수, 쓴 점 번호) — 계수는 np.polyfit 순서(t², t, 1) — 또는 None."""
+
+    def passes(cx, cy, inl):
+        if through is None:
+            return True
+        t0, t1 = P[inl, 0].min() - 0.1, P[inl, 0].max() + after
+        return any(pass_time(cx, cy, q, t0, t1)[1] <= through_tol for q in through)
+
     P = np.asarray(pts, float).reshape(-1, 3)
     P[:, 0] = np.round(P[:, 0], 3)  # 0.1*3 과 0.3 같은 시각 (polyfit 이 같은 t 를 다르다고 보면 불안정)
     if len(P) < min_pts or len(np.unique(P[:, 0])) < min_pts:
@@ -163,14 +195,14 @@ def flight_fit(pts, tol: float = 10.0, min_pts: int = 4, acc=(20.0, 3000.0), tri
         r = np.hypot(np.polyval(cx, P[:, 0]) - P[:, 1], np.polyval(cy, P[:, 0]) - P[:, 2])
         inl = np.flatnonzero(r <= tol)
         nt = len(np.unique(P[inl, 0]))
-        if nt >= min_pts and (best is None or nt > best[0] or (nt == best[0] and r[inl].sum() < best[1])):
+        if nt >= min_pts and passes(cx, cy, inl) and (best is None or nt > best[0] or (nt == best[0] and r[inl].sum() < best[1])):
             best = (nt, r[inl].sum(), inl)
     if best is None:
         return None
     inl = best[2]
     cx = np.polyfit(P[inl, 0], P[inl, 1], 2)
     cy = np.polyfit(P[inl, 0], P[inl, 2], 2)
-    if not acc[0] <= cy[0] <= acc[1]:
+    if not acc[0] <= cy[0] <= acc[1] or not passes(cx, cy, inl):
         return None
     return cx, cy, inl
 

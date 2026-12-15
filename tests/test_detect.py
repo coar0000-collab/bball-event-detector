@@ -150,7 +150,7 @@ def test_auto_foot_follows_ball_flight_back_to_shooter(tmp_path, capsys, monkeyp
         wr.writerow({"t_sec": 5.5, "u": "", "v": "", "team": "away", "zone": "FT"})
     out = tmp_path / "auto.csv"
     cli.main(["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
-              "--skip-ft", "--out", str(out)])
+              "--skip-ft", "--hold-fallback", "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
     assert rows[0]["auto_why"] == "flight" and (float(rows[0]["u"]), float(rows[0]["v"])) == (115.0, 230.0), txt
@@ -160,3 +160,115 @@ def test_auto_foot_follows_ball_flight_back_to_shooter(tmp_path, capsys, monkeyp
     assert rows[2]["u"] == "" and rows[2]["auto_why"] == "no_flight/no_ball", txt
     assert rows[3].get("auto_why", "") == "" and rows[3]["zone"] == "FT"
     assert "찾음 1/3" in txt
+
+
+def test_flight_fit_must_pass_the_rim():
+    """들어간 슛의 공 길은 림을 지난다: 점이 더 많은 엉뚱한 길(패스)이 있어도 림을 지나는 길을 고른다."""
+    shot = [(s, *_flight(s)) for s in np.arange(0.2, 0.85, 0.1)]  # (500, 100) 림으로
+    pass_ = [(s, 300 + 300 * s, 250 - 200 * s + 150 * s * s) for s in np.arange(0.0, 1.25, 0.1)]  # 13개, 림 근처 안 감
+    cx, cy, inl = DT.flight_fit(shot + pass_)
+    assert len(inl) == 13  # 림을 안 보면 점이 많은 패스
+    cx, cy, inl = DT.flight_fit(shot + pass_, through=[(500.0, 100.0)])
+    assert set(range(7)) <= set(inl) and len(inl) <= 8  # 두 길이 엇갈리는 점 하나는 겹칠 수 있음
+    tau, d = DT.pass_time(cx, cy, (500.0, 100.0), 0.1, 1.3)
+    assert abs(tau - 0.8) < 0.1 and d < 20
+    tau, d = DT.pass_time(np.polyfit([0.2, 0.5, 0.8], [_flight(s)[0] for s in (0.2, 0.5, 0.8)], 2),
+                          np.polyfit([0.2, 0.5, 0.8], [_flight(s)[1] for s in (0.2, 0.5, 0.8)], 2), (500.0, 100.0), 0.1, 1.3)
+    assert abs(tau - 0.8) < 0.01 and d < 1
+    assert DT.flight_fit(pass_, through=[(500.0, 100.0)]) is None
+    # 붉은 쪽 공 색(색상 0~3)도 공
+    f = np.full((50, 50, 3), 90, np.uint8)
+    cv2.circle(f, (25, 25), 8, (0, 10, 200), -1)
+    assert DT.ball_like(f, DT.Det(DT.BALL, 0.3, (17, 17, 33, 33)))
+
+
+def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch):
+    """judge-shots 가 남긴 슛 화면 캘리브레이션(--calib-dir)이 있으면: 림 자리를 카메라로 찍어 그 주변만 원본 해상도로 잘라
+    공을 찾고, 림을 지나는 공 길만 쓰고, 코트 밖 사람은 빼고, 림을 지난 시각(auto_rim_s)도 적는다. 캘리브레이션 없는 슛은 no_calib."""
+    import json
+
+    from gtt import camera as CAM
+    from gtt.court import FIBA
+    from test_camera import _cam
+
+    W, Hh = 640, 360
+    K, R, tvec, H = _cam(f=700.0, pos=(14.0, -9.0, 7.5), look=(5.0, 7.5, 0.0), w=W, h=Hh)
+
+    def proj(x, y, z):
+        q = K @ (R @ np.array([x, y, z]) + tvec)
+        return q[:2] / q[2]
+
+    rim = proj(FIBA.rim_from_baseline, 7.5, 3.05)
+
+    def ball3d(s):  # 슛: (6.0, 7.5, 2.4) 에서 0.9초 뒤 림
+        T = 0.9
+        x = 6.0 + (FIBA.rim_from_baseline - 6.0) * s / T
+        vz = (3.05 - 2.4 + 4.9 * T * T) / T
+        return proj(x, 7.5, 2.4 + vz * s - 4.9 * s * s)
+
+    def person(x, y):
+        fu, fv = proj(x, y, 0.0)
+        hu, hv = proj(x, y, 1.95)
+        hgt = fv - hv
+        return DT.Det(DT.PERSON, 0.9, (fu - 0.18 * hgt, hv, fu + 0.18 * hgt, fv))
+
+    A2, B2 = person(6.0, 7.5), person(3.0, 4.0)
+    C2 = DT.Det(DT.PERSON, 0.9, (40.0, 250.0, 80.0, 350.0))  # 코트 밖 (카메라 앞 사이드라인 바깥)
+    assert not (-1 <= HG_court(H, *C2.foot)[1] <= 16), HG_court(H, *C2.foot)
+    assert all(0 <= v < lim for v, lim in zip(rim, (W, Hh)))
+
+    rng = np.random.default_rng(0)
+    bg = cv2.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8), (W, Hh), interpolation=cv2.INTER_NEAREST)
+    bg = cv2.cvtColor(bg, cv2.COLOR_GRAY2BGR)
+    video = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (W, Hh))
+    for i in range(40):
+        f = bg.copy()
+        s = round(i / 10 - 1.0, 3)
+        if 0.1 <= s <= 0.9:
+            cv2.circle(f, tuple(int(round(v)) for v in ball3d(s)), 5, (0, 128, 255), -1)
+        w.write(f)
+    w.release()
+    shapes = []
+
+    class Det2:
+        def __init__(self, path, size=640):
+            pass
+
+        def __call__(self, img, conf=0.3, ball_conf=0.1):
+            shapes.append(img.shape[:2])
+            m = cv2.inRange(cv2.cvtColor(img, cv2.COLOR_BGR2HSV), (5, 120, 120), (25, 255, 255))
+            n, _, st, _ = cv2.connectedComponentsWithStats(m)
+            out = [DT.Det(DT.BALL, 0.2, (float(x), float(y), float(x + bw), float(y + bh)))
+                   for x, y, bw, bh, area in st[1:] if area >= 15]
+            return out + ([A2, B2, C2] if img.shape[:2] == (Hh, W) else [])
+
+    monkeypatch.setattr(DT, "Detector", Det2)
+    cal = tmp_path / "cal"
+    cal.mkdir()
+    (cal / "shot_1_00.json").write_text(json.dumps({"H_court_to_image": H.tolist(),
+                                                    "lens": {"k1": 0.0, "width": W, "height": Hh, "pad": 0}}))
+    shots = tmp_path / "shots.csv"
+    fu, fv = A2.foot
+    with open(shots, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.DictWriter(fh, fieldnames=["t_sec", "u", "v", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.0, "u": round(fu + 3, 1), "v": round(fv, 1), "team": "home"})
+        wr.writerow({"t_sec": 2.5, "u": 100, "v": 200, "team": "away"})
+    out = tmp_path / "auto.csv"
+    cli.main(["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
+              "--calib-dir", str(cal), "--crop", "320", "--out", str(out)])
+    txt = capsys.readouterr().out
+    rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert rows[0]["auto_why"] == "flight", txt
+    assert np.hypot(float(rows[0]["u"]) - fu, float(rows[0]["v"]) - fv) < 0.2
+    assert rows[0]["auto_people"] == "2"  # 코트 밖 C2 뺌
+    assert abs(float(rows[0]["auto_rim_s"]) - 0.9) <= 0.06 and abs(float(rows[0]["auto_release_s"])) <= 0.1, rows[0]
+    assert (320, 320) in shapes  # 림 주변을 원본 해상도로 잘라 검출
+    assert rows[1]["auto_why"] == "no_calib" and rows[1]["u"] == ""
+
+
+def HG_court(H, u, v):
+    from gtt import homography as HG
+
+    return HG.image_to_court(H, u, v)

@@ -2152,14 +2152,56 @@ def cmd_judge_shots(a):
           f"같은 자리 기준 화면 {a.min_votes}개 미만 {n_low}개)")
 
 
-def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher):
+def _shot_geometry(calib_dir, t: float, shape, spec, margin: float = 1.0):
+    """judge-shots --img-dir 가 슛마다 남긴 그 화면 캘리브레이션(shot_<t>.json: 편 화면 H·렌즈)에서 림 자리(원본 화면,
+    화면 안의 것만)와 코트 중앙 자리, 원본 화면 발 자리 → 코트 안(± margin m)인지 판정 함수. 없으면 None."""
+    from . import camera as CAM
+    from .lens import Lens
+
+    f = Path(calib_dir) / (f"shot_{t:.2f}".replace(".", "_") + ".json")
+    if not f.exists():
+        return None
+    d = json.loads(f.read_text(encoding="utf-8"))
+    H = np.array(d["H_court_to_image"], float)
+    h, w = shape[:2]
+    ld = d.get("lens") or {"k1": 0.0, "width": w, "height": h, "pad": 0}
+    lens = Lens(float(ld["k1"]), int(ld["width"]), int(ld["height"]), int(ld.get("pad", -1)))
+    cw, ch = lens.canvas_size
+    cam = CAM.from_homography(H, (ch, cw), cx=lens.center[0] + lens.pad, cy=lens.center[1] + lens.pad)
+    rims = []
+    if cam is not None:
+        for side in ("left", "right"):
+            q = lens.distort_pts([CAM.rim_point(cam, spec, side)])[0]
+            if np.all(np.isfinite(q)) and 0 <= q[0] < w and 0 <= q[1] < h:
+                rims.append((side, (float(q[0]), float(q[1]))))
+    mid = lens.distort_pts(HG.project(H, [[spec.length / 2.0, spec.width / 2.0]]))[0]
+    Hi = np.linalg.inv(H)
+
+    def on_court(u, v):
+        c = HG.project(Hi, lens.undistort_pts([[u, v]]))[0]
+        return bool(-margin <= c[0] <= spec.length + margin and -margin <= c[1] <= spec.width + margin)
+
+    return {"rims": rims, "mid": (float(mid[0]), float(mid[1])), "on_court": on_court}
+
+
+def _rim_crop(rim, mid, shape, size: int):
+    """림 자리에서 코트 가운데 쪽으로 뻗은 size x size 원본 해상도 자르기 (x0, y0, w, h): 림이 가로 20% 자리, 세로 35% 자리."""
+    h, w = shape[:2]
+    cw, ch = min(size, w), min(size, h)
+    x0 = rim[0] - (0.2 if mid[0] >= rim[0] else 0.8) * cw
+    y0 = rim[1] - 0.35 * ch
+    return int(min(max(0, x0), w - cw)), int(min(max(0, y0), h - ch)), cw, ch
+
+
+def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None):
     """슛 시각 t 의 슈터 (Det, 방법, 공이 손을 떠난 시각 t 기준 초, 진단) 또는 (None, 이유, None, 진단).
-    진단: 공 후보 점 수(auto_ball_pts), 공 길에 든 점 수(auto_flight_pts), 슛 화면 사람 수(auto_people).
     1) 날아가는 공: t-0.3 ~ t+flight_s 화면(--flight-step 간격)의 공 후보(신발·로고·그래픽·색 거름, DT.ball_candidates)를
        화면 이동(특징점, 이웃 화면끼리 이어 붙임 — 카메라가 공을 따라 돌아도)으로 t 화면 좌표에 옮겨 2차 곡선 길을 맞추고
        (DT.flight_fit), 그 길을 거꾸로 따라가 공이 손을 떠난 사람(DT.release_shooter).
-       손에 든 공은 거의 안 잡히지만(실제 KBA 슛 화면 한 장: 112 중 29) 림으로 날아가는 공은 배경이 단순해 잘 잡힌다.
-    2) 안 되면 t 화면 한 장에서 공(거른 것)을 든 사람."""
+    2) geo(그 화면 캘리브레이션, _shot_geometry)가 있으면: 공은 림 주변을 원본 해상도로 잘라 찾고(--crop, 통째로 줄여 넣으면
+       공이 5px 남짓이라 거의 못 잡음 — 실제 KBA 2판 112 중 35), 길은 림을 지나야 하며(들어간 슛), 코트 밖 사람은 뺀다.
+    3) 공 길이 안 되면 --hold-fallback 일 때만 t 화면 한 장에서 공(거른 것)을 든 사람 (실제 KBA 2판: 8개 중 2개만 맞음).
+    진단: 공 후보 점 수(auto_ball_pts), 공 길에 든 점 수(auto_flight_pts), 슛 화면 사람 수(auto_people), 림을 지난 시각(auto_rim_s)."""
     from . import detect as DT
 
     ref = raw_v.frame_at(t)
@@ -2168,9 +2210,23 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher):
     if ignore is not None:
         h, w = ignore.shape[:2]
         people = [d for d in people if not ignore[min(h - 1, max(0, int(d.foot[1]))), min(w - 1, max(0, int(d.foot[0])))]]
+    rims, crops = [], [None]
+    if geo is not None:
+        people = [d for d in people if geo["on_court"](*d.foot)]
+        rims = [q for _, q in geo["rims"]]
+        if rims and a.crop > 0:
+            crops = [_rim_crop(q, geo["mid"], ref.shape, a.crop) for q in rims]
+
+    def balls(f, dk_full=None):
+        if crops == [None]:
+            dk = dk_full if dk_full is not None else det(f, conf=a.conf, ball_conf=a.ball_conf)
+        else:
+            dk = [d for c in crops for d in DT.detect_in(det, f, c, conf=a.conf, ball_conf=a.ball_conf)]
+        return DT.ball_candidates(dk, f, ignore)
+
     gref = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
     step = a.flight_step
-    pts = [(0.0, *b.center) for b in DT.ball_candidates(dets_ref, ref, ignore)]
+    pts = [(0.0, *b.center) for b in balls(ref, dets_ref)]
     for direction, last in ((-1, int(round(0.3 / step))), (1, int(round(a.flight_s / step)))):
         M, gprev = np.eye(3), gref
         for k in range(1, last + 1):
@@ -2186,23 +2242,31 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher):
             if F is None:  # 화면 전환 — 이 방향은 여기까지
                 break
             M, gprev = M @ F, g
-            for b in DT.ball_candidates(det(f, conf=a.conf, ball_conf=a.ball_conf), f, ignore):
+            for b in balls(f):
                 q = M @ np.array([b.center[0], b.center[1], 1.0])
                 pts.append((direction * step * k, q[0] / q[2], q[1] / q[2]))
-    why = "no_flight"
-    info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people)}
-    fit = DT.flight_fit(pts, tol=a.flight_tol)
+    why = "no_flight" if not (geo is not None and not rims) else "no_rim_in_view"
+    info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people), "auto_rim_s": ""}
+    fit = None
+    if geo is None or rims or not a.need_rim:
+        fit = DT.flight_fit(pts, tol=a.flight_tol, through=rims or None, through_tol=a.rim_tol)
     if fit is not None:
         cx, cy, inl = fit
         info["auto_flight_pts"] = len(inl)
-        shooter, tau = DT.release_shooter(people, cx, cy, min(pts[i][0] for i in inl))
+        t_first, t_last = min(pts[i][0] for i in inl), max(pts[i][0] for i in inl)
+        if rims:
+            info["auto_rim_s"] = round(min((DT.pass_time(cx, cy, q, t_first - 0.1, t_last + 0.5) for q in rims),
+                                           key=lambda x: x[1])[0], 2)
+        shooter, tau = DT.release_shooter(people, cx, cy, t_first)
         if shooter is not None:
             return shooter, "flight", round(tau, 2), info
         why = "flight_no_person"
-    shooter, _, why0 = DT.pick_shooter(people + DT.ball_candidates(dets_ref, ref, ignore))
-    if shooter is not None:
-        return shooter, "ball_in_box", 0.0, info
-    return None, f"{why}/{why0}", None, info
+    if a.hold_fallback:
+        shooter, _, why0 = DT.pick_shooter(people + DT.ball_candidates(dets_ref, ref, ignore))
+        if shooter is not None:
+            return shooter, "ball_in_box", 0.0, info
+        why = f"{why}/{why0}"
+    return None, why, None, info
 
 
 def cmd_auto_foot(a):
@@ -2219,6 +2283,7 @@ def cmd_auto_foot(a):
     det = DT.Detector(a.model, size=a.size)
     orb, matcher = HG.make_orb(), cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     rows = SC.read_csv(a.shots)
+    spec = _spec(a.spec)
     img_dir = Path(a.img_dir) if a.img_dir else None
     if img_dir is not None:
         img_dir.mkdir(parents=True, exist_ok=True)
@@ -2238,7 +2303,13 @@ def cmd_auto_foot(a):
         r2["label_u"], r2["label_v"] = r.get("u", ""), r.get("v", "")
         if "foot_point" in r:  # 자동 발은 박스 아래 가운데(두 발 사이)라 발끝 표시는 원래 라벨 것
             r2["label_foot_point"], r2["foot_point"] = r.get("foot_point", ""), "mid"
-        shooter, why, tau, info = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher)
+        geo = None
+        if a.calib_dir:
+            geo = _shot_geometry(a.calib_dir, t, (raw_v.height, raw_v.width), spec, margin=a.court_margin)
+        if a.calib_dir and geo is None:  # judge-shots 도 코트를 못 맞춘 화면(클로즈업·전환) — 판정도 못 하므로 찍지 않음
+            shooter, why, tau, info = None, "no_calib", None, {}
+        else:
+            shooter, why, tau, info = _auto_shooter(det, raw_v, t, ignore, a, orb, matcher, geo)
         r2.update(info)
         if shooter is not None and (shooter.box[3] - shooter.box[1]) > a.max_h * raw_v.height:
             shooter, why = None, "closeup"
@@ -2262,6 +2333,8 @@ def cmd_auto_foot(a):
                 cv2.circle(img, (int(fu), int(fv)), 6, (0, 255, 255), 2)
                 if r.get("u", "") not in ("", None):
                     cv2.circle(img, (int(float(r["u"])), int(float(r["v"]))), 6, (0, 0, 255), 2)
+                for _, q in (geo or {}).get("rims", []):
+                    cv2.circle(img, (int(q[0]), int(q[1])), int(a.rim_tol), (0, 255, 0), 2)
                 cv2.putText(img, f"{t:.2f}s {why}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
                 cv2.imwrite(str(img_dir / f"auto_{t:.2f}".replace(".", "_")) + ".jpg", img)
         out.append(r2)
@@ -3023,7 +3096,17 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--flight-s", type=float, default=1.5, help="슛 시각 뒤 몇 초까지 날아가는 공을 볼지")
     q.add_argument("--flight-step", type=float, default=0.1, help="날아가는 공을 볼 화면 간격(초)")
     q.add_argument("--flight-tol", type=float, default=10.0, help="공 길(2차 곡선)에서 이 px 안이면 같은 공")
-    q.add_argument("--max-h", type=float, default=0.4, help="슈터 박스가 화면 높이의 이 비율보다 크면 클로즈업 → 안 찍음")
+    q.add_argument("--max-h", type=float, default=0.6, help="슈터 박스가 화면 높이의 이 비율보다 크면 클로즈업 → 안 찍음"
+                   " (실제 KBA: 0.4 는 정상 슛 3개도 버림)")
+    q.add_argument("--calib-dir", default=None,
+                   help="judge-shots --img-dir (슛마다 shot_<t>.json 캘리브레이션): 림 주변 원본 해상도로 공 찾기, 공 길은 림을 지나야,"
+                        " 코트 밖 사람 빼기. 그 슛 JSON 이 없으면 no_calib")
+    q.add_argument("--spec", default="FIBA", help="림 자리·코트 크기 (--calib-dir 과 함께). " + SPEC_HELP)
+    q.add_argument("--crop", type=int, default=640, help="--calib-dir: 림 주변 자르기 크기 px (모델 입력과 같게, 0 이면 화면 통째로)")
+    q.add_argument("--rim-tol", type=float, default=20.0, help="--calib-dir: 공 길이 림 자리 이 px 안을 지나야")
+    q.add_argument("--need-rim", action="store_true", help="--calib-dir: 화면에 림이 없으면 공 길을 보지 않음 (no_rim_in_view)")
+    q.add_argument("--court-margin", type=float, default=1.0, help="--calib-dir: 발이 코트 밖 이 m 넘는 사람은 슈터 후보에서 뺌")
+    q.add_argument("--hold-fallback", action="store_true", help="공 길을 못 맞추면 슛 화면 한 장에서 공 든 사람 (정확도 낮음)")
     q.add_argument("--skip-ft", action="store_true", help="자유투(zone FT)는 건너뜀")
     q.add_argument("--graphics-box", action="append", default=None)
     q.add_argument("--no-graphics-mask", action="store_true")
