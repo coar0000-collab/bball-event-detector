@@ -132,11 +132,13 @@ def _resolve_same_moment(out: list[dict]) -> None:
         mates = [x for x in out if x is not b and x["team"] != b["team"] and abs(float(x["t_sec"]) - tb) <= 1.0]
         if not mates:
             continue
-        if all(x.get("flag") in ("merged", "revert", "reverted") for x in mates):
+        # 오독으로 지워진 줄은 빼고 본다 (실제 D202 3950.0: 상대 쪽에 ok +2 와 merged +46 이 같이 있었음)
+        live = [x for x in mates if x.get("flag") not in ("merged", "revert", "reverted")]
+        if not live:
             b["flag"], b["note"] = "ok", "같은 순간 상대 점수 오독은 지움"
-        elif all(x.get("flag") in ("check", "ok") and 1 <= int(x["delta"]) <= 3 for x in mates):
+        elif all(x.get("flag") in ("check", "ok") and 1 <= int(x["delta"]) <= 3 for x in live):
             b["flag"], b["note"] = "ok", "두 팀 득점이 같이 오름"
-            for x in mates:
+            for x in live:
                 if x.get("flag") == "check":
                     x["flag"], x["note"] = "ok", "두 팀 득점이 같이 오름"
 

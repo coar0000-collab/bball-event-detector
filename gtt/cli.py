@@ -2152,6 +2152,89 @@ def cmd_judge_shots(a):
           f"같은 자리 기준 화면 {a.min_votes}개 미만 {n_low}개)")
 
 
+def cmd_auto_foot(a):
+    """슛마다 그 시각 화면에서 사람·공을 찾아(YOLOX ONNX, CPU) 공을 든 사람의 발 자리(박스 아래 가운데)를 찍는다.
+
+    사람이 찍던 발 위치를 자동으로: 결과 CSV 의 u, v 를 자동 값으로 바꾸고 원래 값은 label_u, label_v 로 남겨
+    judge-shots 에 그대로 넣을 수 있다. 슛 시각 화면에서 공을 든 사람을 못 찾으면 ±--search-s 안 옆 화면(0.1초 간격, 가까운
+    것부터)을 본다. 그래도 못 찾으면 u, v 를 비우고 이유(auto_why)를 적는다 — 짐작하지 않는다.
+    원래 좌표가 있으면 화면 거리(auto_err_px)와 통계를 낸다. 자유투(zone FT)는 --skip-ft 면 건너뛴다."""
+    from . import detect as DT
+    from . import scorecheck as SC
+
+    raw_v = Video(a.video)
+    ignore = _graphics_raw(raw_v, 0.0, raw_v.duration or 600.0, a.graphics_box, auto=not a.no_graphics_mask)
+    det = DT.Detector(a.model, size=a.size)
+    rows = SC.read_csv(a.shots)
+    img_dir = Path(a.img_dir) if a.img_dir else None
+    if img_dir is not None:
+        img_dir.mkdir(parents=True, exist_ok=True)
+    out, errs, n_try = [], [], 0
+    offs = [0.0] + [s * k * 0.1 for k in range(1, int(round(a.search_s / 0.1)) + 1) for s in (-1, 1)]
+    for r in rows:
+        r2 = dict(r)
+        try:
+            t = float(r["t_sec"])
+        except (KeyError, TypeError, ValueError):
+            out.append(r2)
+            continue
+        if a.skip_ft and str(r.get("zone", "")).upper() == "FT":
+            out.append(r2)
+            continue
+        n_try += 1
+        r2["label_u"], r2["label_v"] = r.get("u", ""), r.get("v", "")
+        if "foot_point" in r:  # 자동 발은 박스 아래 가운데(두 발 사이)라 발끝 표시는 원래 라벨 것
+            r2["label_foot_point"], r2["foot_point"] = r.get("foot_point", ""), "mid"
+        found, why, used = None, "", ""
+        for dt in offs:
+            if t + dt < 0:
+                continue
+            frame = raw_v.frame_at(t + dt)
+            dets = det(frame, conf=a.conf, ball_conf=a.ball_conf)
+            shooter, ball, why0 = DT.pick_shooter(dets, ignore=ignore)
+            if dt == 0.0:
+                why = why0
+                n_person = sum(1 for d in dets if d.cls == DT.PERSON)
+            if shooter is not None:
+                found, used, why = (shooter, ball, frame, dets), round(dt, 2), why0
+                break
+        r2.update({"auto_why": why, "auto_dt": used, "auto_n_person": n_person})
+        if found is None:
+            r2.update({"u": "", "v": "", "auto_score": "", "auto_err_px": ""})
+        else:
+            shooter, ball, frame, dets = found
+            fu, fv = shooter.foot
+            r2.update({"u": round(fu, 1), "v": round(fv, 1), "auto_score": round(shooter.score, 3),
+                       "auto_ball": round(ball.score, 3) if ball else ""})
+            try:
+                e = float(np.hypot(fu - float(r["u"]), fv - float(r["v"])))
+                r2["auto_err_px"] = round(e, 1)
+                errs.append(e)
+            except (KeyError, TypeError, ValueError):
+                r2["auto_err_px"] = ""
+            if img_dir is not None:
+                img = frame.copy()
+                for d in dets:
+                    x0, y0, x1, y1 = map(int, d.box)
+                    col = (0, 255, 255) if d is shooter else (0, 128, 255) if d.cls == DT.BALL else (200, 200, 200)
+                    cv2.rectangle(img, (x0, y0), (x1, y1), col, 2 if d is shooter else 1)
+                cv2.circle(img, (int(fu), int(fv)), 6, (0, 255, 255), 2)
+                if r.get("u", "") not in ("", None):
+                    cv2.circle(img, (int(float(r["u"])), int(float(r["v"]))), 6, (0, 0, 255), 2)
+                cv2.imwrite(str(img_dir / f"auto_{t:.2f}".replace(".", "_")) + ".jpg", img)
+        out.append(r2)
+        print(f"{r.get('time') or t} {r.get('team', '')}: "
+              + (f"발 ({r2['u']}, {r2['v']}) 옆 화면 {used:+.1f}s" if found else f"못 찾음 ({why})")
+              + (f", 사람이 찍은 자리와 {r2['auto_err_px']}px" if r2.get("auto_err_px", "") != "" else ""))
+    _write_csv(a.out, out)
+    got = sum(1 for r in out if r.get("auto_why") and r.get("u", "") != "")
+    msg = f"저장: {a.out} (찾음 {got}/{n_try}"
+    if errs:
+        e = np.array(errs)
+        msg += f", 사람이 찍은 자리와 중앙값 {np.median(e):.1f}px, 20px 안 {int((e <= 20).sum())}/{len(e)}, 40px 안 {int((e <= 40).sum())}/{len(e)}"
+    print(msg + ")")
+
+
 def cmd_hidden_lines(a):
     """캘리브레이션 화면(사람이 맞춘 H)에서 화면 안에 있는데도 흰 선이 전혀 안 보이는 코트 라인 자리를 찾아, 규격 JSON 의
     hidden(코트 직사각형)으로 저장한다. 라인 정합 점수·줄 검사에서 그 자리를 빼면 맞는 H 의 점수가 제대로 나온다.
@@ -2886,6 +2969,20 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--redo", action="store_true", help="--out 에 이미 있는 슛도 다시")
     q.add_argument("--no-motion", action="store_true", help="슛 앞 2초 화면 움직임(pre_motion, 자유투 단서)을 재지 않음")
     q.add_argument("--out", default="out/shots_judged.csv")
+
+    q = add("auto-foot", cmd_auto_foot, "슛 시각 화면에서 공을 든 사람의 발 자리를 자동으로 찍기 (YOLOX ONNX, CPU)")
+    q.add_argument("--shots", required=True, help="t_sec 가 있는 슛 CSV (u, v 가 있으면 비교용으로 label_u/v 에 남김)")
+    q.add_argument("--video", required=True)
+    q.add_argument("--model", required=True, help="YOLOX COCO ONNX (예: yolox_s.onnx, 입력 640)")
+    q.add_argument("--size", type=int, default=640, help="모델 입력 크기 (yolox_s 640, tiny·nano 416)")
+    q.add_argument("--conf", type=float, default=0.3)
+    q.add_argument("--ball-conf", type=float, default=0.1)
+    q.add_argument("--search-s", type=float, default=0.5, help="슛 시각에서 못 찾으면 앞뒤 몇 초까지 볼지")
+    q.add_argument("--skip-ft", action="store_true", help="자유투(zone FT)는 건너뜀")
+    q.add_argument("--graphics-box", action="append", default=None)
+    q.add_argument("--no-graphics-mask", action="store_true")
+    q.add_argument("--img-dir", default=None, help="슛마다 검출 박스·자동 발(노랑)·사람이 찍은 발(빨강) 그림")
+    q.add_argument("--out", default="out/shots_auto_foot.csv")
 
     q = add("hidden-lines", cmd_hidden_lines, "캘리브레이션 화면에서 늘 안 보이는 코트 라인 자리를 찾아 규격 JSON 의 hidden 으로 저장")
     q.add_argument("--video", required=True)

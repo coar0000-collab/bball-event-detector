@@ -203,9 +203,13 @@ def test_same_moment_changes():
     noisy = SC.resolve_corrections([ev(4117, "away", 2, "check"), ev(4117, "home", 40, "check"),
                                     ev(4119, "home", -40, "correction")])
     assert noisy[0]["flag"] == "ok" and noisy[1]["flag"] == "merged" and noisy[2]["flag"] == "merged"
+    # 상대 쪽에 진짜 득점과 오독(뒤에 지워짐)이 같이 있으면 오독은 빼고 본다 (D202 3950.0)
+    mixed = SC.resolve_corrections([ev(3950, "away", 3, "check"), ev(3950, "home", 2, "check"), ev(3950, "home", 46, "check"),
+                                    ev(3952, "home", -46, "correction")])
+    assert [e["flag"] for e in mixed if e["team"] == "away"] == ["ok"], mixed
     junk = SC.resolve_corrections([ev(1221, "home", 2, "check"), ev(1221, "away", 16, "check")])
     assert [e["flag"] for e in junk] == ["check", "check"]
-    for f in (both, noisy, junk):
+    for f in (both, noisy, junk, mixed):
         assert SC.resolve_corrections(f) == f
 
 
