@@ -159,8 +159,9 @@ def test_misread_detour_is_merged():
               ev(900, "home", 2), ev(917, "home", -10, "correction"), ev(919, "home", 10, "check")]
     fixed = SC.resolve_corrections(events)
     got = [(float(e["t_sec"]), int(e["delta"]), e["flag"]) for e in fixed]
-    assert got[1] == (4241, 2, "ok") and got[2][2] == "merged"
-    assert got[3] == (533.5, 2, "ok") and got[4][2] == "merged"
+    # 시각은 바른 값이 다시 읽힌 마지막 변화 (실제 KBA: 오독이 시작된 4241 은 슛보다도 앞, 바른 69 는 4247)
+    assert got[1] == (4247, 2, "ok") and got[2][2] == "merged"
+    assert got[3] == (536, 2, "ok") and got[4][2] == "merged"
     assert got[6][2] == "merged" and got[7][2] == "merged"  # 14→'4'→14: 합 0 → 득점 아님
     assert "오독" in fixed[1]["note"]
     assert SC.resolve_corrections(fixed) == fixed
@@ -183,3 +184,34 @@ def test_score_given_to_wrong_team_is_moved():
     # 짝(같은 순간 다른 팀 -2)이 없으면 그대로 check
     lone = SC.resolve_corrections([ev(10, "away", 2, "check")])
     assert lone[0]["flag"] == "check"
+
+
+def test_misread_after_real_score_keeps_both():
+    """KBA D202 484.0 +3 (진짜) 뒤 505.5 -3(오독)·510.0 +5(바른 값) → 앞 +3 은 그대로, 뒤는 +2 하나 (510.0)."""
+    events = [ev(484, "home", 3), ev(505.5, "home", -3, "correction"), ev(510, "home", 5, "check")]
+    fixed = SC.resolve_corrections(events)
+    got = [(float(e["t_sec"]), int(e["delta"]), e["flag"]) for e in fixed]
+    assert got == [(484, 3, "ok"), (510, 2, "ok"), (510, 5, "merged")], got
+    assert SC.resolve_corrections(fixed) == fixed
+
+
+def test_same_moment_changes():
+    """같은 순간 두 팀이 같이 바뀜: 두 팀 다 1~3 이면 둘 다 득점 (D201 1685.5), 상대 쪽이 오독으로 지워지면 이쪽만 득점
+    (D202 4117.0), 상대가 말이 안 되게 크면(쿼터 사이 다른 화면 7-7 → 9-23) 그대로 check."""
+    both = SC.resolve_corrections([ev(1685.5, "home", 2, "check"), ev(1685.5, "away", 3, "check")])
+    assert [e["flag"] for e in both] == ["ok", "ok"]
+    noisy = SC.resolve_corrections([ev(4117, "away", 2, "check"), ev(4117, "home", 40, "check"),
+                                    ev(4119, "home", -40, "correction")])
+    assert noisy[0]["flag"] == "ok" and noisy[1]["flag"] == "merged" and noisy[2]["flag"] == "merged"
+    junk = SC.resolve_corrections([ev(1221, "home", 2, "check"), ev(1221, "away", 16, "check")])
+    assert [e["flag"] for e in junk] == ["check", "check"]
+    for f in (both, noisy, junk):
+        assert SC.resolve_corrections(f) == f
+
+
+def test_two_scores_read_as_one_jump_are_split():
+    """득점 둘이 1초 사이에 올라 +4 하나로 읽히면(D201 3255.9·3259.0) 득점 둘로 나눈다."""
+    fixed = SC.resolve_corrections([ev(3260, "home", 4, "check"), ev(3300, "away", 2)])
+    assert [(e["team"], int(e["delta"]), e["flag"]) for e in fixed] == [("home", 2, "ok"), ("home", 2, "ok"), ("away", 2, "ok")]
+    assert "짐작" in fixed[0]["note"]
+    assert SC.resolve_corrections(fixed) == fixed

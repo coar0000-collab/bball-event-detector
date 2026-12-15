@@ -153,7 +153,10 @@ def cmd_scorebug_read(a):
         rh = SB.read_number_near(cfg.crop(frame, "home"), tmpl, ph, cfg.max_digits)
         ra = SB.read_number_near(cfg.crop(frame, "away"), tmpl, pa, cfg.max_digits)
         raw.append({"t_sec": round(t, 2), "home": rh.value, "away": ra.value, "home_conf": round(rh.confidence, 3), "away_conf": round(ra.confidence, 3)})
-        for e in det.push(t, rh.value, ra.value):
+        # 판독 신뢰도가 낮은 화면(쿼터 사이 다른 그래픽 등)은 버린다 (실제 KBA D201 1171.0: 7-7 을 0.26/0.16 으로 읽어 가짜 득점 2개)
+        hv = rh.value if rh.confidence >= a.min_conf else None
+        av = ra.value if ra.confidence >= a.min_conf else None
+        for e in det.push(t, hv, av):
             row = e.as_row()
             row["team_name"] = cfg.home_name if e.team == "home" else cfg.away_name
             row["time"] = fmt_time(e.t)
@@ -2704,6 +2707,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--start", type=float, default=0.0)
     q.add_argument("--end", type=float, default=None)
     q.add_argument("--stable-n", type=int, default=3)
+    q.add_argument("--min-conf", type=float, default=0.0, help="판독 신뢰도가 이보다 낮으면 그 화면은 버림 (KBA: 0.3)")
     q.add_argument("--out", default="out/score_events.csv")
     q.add_argument("--raw", default=None, help="프레임별 판독값 CSV (디버그용)")
 
@@ -2726,7 +2730,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--shot-col", default=None, help="사람이 찍은 슛 순간 열 (있으면 그때 시계 상태도 적음)")
     q.add_argument("--min-lag", type=float, default=3.0, help="점수판은 실제 득점보다 최소 몇 초 늦게 바뀌나")
     q.add_argument("--max-lag", type=float, default=20.0)
-    q.add_argument("--hold", type=float, default=5.0, help="그 앞 몇 초 동안 멈춰 있어야 자유투로 볼지")
+    q.add_argument("--hold", type=float, default=4.0, help="그 앞 몇 초 동안 멈춰 있어야 자유투로 볼지 (실제 KBA D201 로 정함)")
     q.add_argument("--out", default="out/ft_guess.csv")
 
     q = add("calibrate", cmd_calibrate, "코트 랜드마크를 클릭해 화면↔코트 변환 저장")

@@ -27,9 +27,17 @@ def resolve_corrections(rows: list[dict], window: float = 30.0, lookback: float 
       두 번 올랐다가 341s 에 -2 로 한꺼번에 지워졌다.
     정상(ok)만 득점으로 세므로 score-check 는 고친 뒤의 점수로 비교한다.
 
-    먼저 '오독 구간'을 합친다: 같은 팀에서 말이 안 되는 변화(check/correction, 3점보다 큼)가 window 초 안에 이어지고
-    그 합이 1~3 이면 점수판이 한 번 바뀐 것을 잘못 읽은 것이다 → 첫 변화를 그 합의 정상 득점으로, 나머지는 "merged".
-    실제 영상: 67→69 를 67→'6'(-61)→69(+63) 로 읽음, 22→24 를 '114'(+92)→24(-90) 로 읽음. 합이 0 이면 모두 "merged"."""
+    먼저 '오독 구간'을 합친다: 같은 팀에서 check/correction 이 window 초 안에 이어지고 그중 말이 안 되는 변화(3점보다 큼)가
+    있으며 그 합이 1~3 이면 점수판이 한 번 바뀐 것을 잘못 읽은 것이다 → 첫 변화를 그 합의 정상 득점으로, 나머지는 "merged".
+    실제 영상: 67→69 를 67→'6'(-61)→69(+63) 로 읽음, 22→24 를 '114'(+92)→24(-90) 로 읽음, KBA D202 11→13 을 -3·+5 로 읽음
+    (앞 +3 득점까지 취소됐었다). 합이 0 이면 모두 "merged". 시각은 바른 값이 다시 읽힌 마지막 변화 시각으로 둔다
+    (실제 KBA D202 580.5→592.5 등 4곳, D201 4241→4247: 오독이 시작된 시각은 슛보다도 앞이었다).
+
+    끝으로 같은 순간 두 팀이 같이 바뀐 것(check)을 푼다: 다른 팀에 올렸다 바로잡음(_resolve_team_swaps), 상대 변화가 오독으로
+    지워졌거나 두 팀 다 1~3 이면 정상 득점. 한 팀만 +4~+6 이 한 번에 오른 것(득점 둘이 1초 사이에 올라 한 번에 읽힘,
+    실제 D201 3255.9·3259.0 → +4)은 득점 둘로 나눈다 (나눈 값은 짐작, note)."""
+    from .video import fmt_time
+
     out = [dict(r) for r in rows]
     order = sorted(range(len(out)), key=lambda i: float(out[i]["t_sec"]))
     for team in {r["team"] for r in out}:
@@ -37,7 +45,7 @@ def resolve_corrections(rows: list[dict], window: float = 30.0, lookback: float 
         p = 0
         while p < len(idx):
             e = out[idx[p]]
-            if e.get("flag") not in ("check", "correction") or abs(int(e["delta"])) <= 3:
+            if e.get("flag") not in ("check", "correction"):
                 p += 1
                 continue
             t0, acc, run = float(e["t_sec"]), int(e["delta"]), [idx[p]]
@@ -51,14 +59,18 @@ def resolve_corrections(rows: list[dict], window: float = 30.0, lookback: float 
                 q += 1
                 if 0 <= acc <= 3:
                     break
-            if len(run) >= 2 and 0 <= acc <= 3:
+            if len(run) >= 2 and 0 <= acc <= 3 and any(abs(int(out[i]["delta"])) > 3 for i in run):
                 deltas = ", ".join(f"{int(out[i]['delta']):+d}" for i in run)
                 for i in run[1:]:
                     out[i]["flag"] = "merged"
                 if acc == 0:
                     e["flag"] = "merged"
                 else:
-                    e["flag"], e["delta"], e["note"] = "ok", acc, f"오독 구간 합침({deltas})"
+                    e["flag"], e["delta"], e["note"] = "ok", acc, f"오독 구간 합침({deltas}, 처음 {e.get('time', e['t_sec'])})"
+                    last = out[run[-1]]
+                    e["t_sec"] = last["t_sec"]
+                    if "time" in e:
+                        e["time"] = last.get("time", fmt_time(float(last["t_sec"])))
                 p = q
             else:
                 p += 1
@@ -102,7 +114,51 @@ def resolve_corrections(rows: list[dict], window: float = 30.0, lookback: float 
                     out[q]["note"] = f"늦은 정정({e.get('time', round(t, 1))} {d:+d})으로 취소"
                 e["flag"] = "merged"
     _resolve_team_swaps(out, window)
-    return out
+    _resolve_same_moment(out)
+    return _split_multi(out)
+
+
+def _resolve_same_moment(out: list[dict]) -> None:
+    """같은 순간(1초 안) 두 팀이 같이 바뀌어 check 로 남은 1~3 증가: 상대 쪽 변화가 모두 오독으로 지워졌으면(merged/revert/
+    reverted) 이쪽은 진짜 득점 (실제 KBA D202 4117.0·4520.0). 상대도 1~3 증가 check 면 두 득점이 같이 오른 것 (D201 1685.5)."""
+    for b in out:
+        try:
+            d = int(b["delta"])
+        except (KeyError, ValueError):
+            continue
+        if b.get("flag") != "check" or not 1 <= d <= 3:
+            continue
+        tb = float(b["t_sec"])
+        mates = [x for x in out if x is not b and x["team"] != b["team"] and abs(float(x["t_sec"]) - tb) <= 1.0]
+        if not mates:
+            continue
+        if all(x.get("flag") in ("merged", "revert", "reverted") for x in mates):
+            b["flag"], b["note"] = "ok", "같은 순간 상대 점수 오독은 지움"
+        elif all(x.get("flag") in ("check", "ok") and 1 <= int(x["delta"]) <= 3 for x in mates):
+            b["flag"], b["note"] = "ok", "두 팀 득점이 같이 오름"
+            for x in mates:
+                if x.get("flag") == "check":
+                    x["flag"], x["note"] = "ok", "두 팀 득점이 같이 오름"
+
+
+def _split_multi(out: list[dict]) -> list[dict]:
+    """한 팀만 +4~+6 이 한 번에 오르고(check) 뒤에 고쳐지지 않은 것은 득점 둘 (나눈 점수는 짐작)."""
+    res = []
+    for e in out:
+        try:
+            d = int(e["delta"])
+        except (KeyError, ValueError):
+            res.append(e)
+            continue
+        if e.get("flag") == "check" and 4 <= d <= 6 and not any(
+                x is not e and x["team"] != e["team"] and abs(float(x["t_sec"]) - float(e["t_sec"])) <= 1.0 for x in out):
+            a = 3 if d == 6 else 2
+            note = f"한 번에 오른 +{d} 를 득점 둘로 나눔 (+{a}, +{d - a} 은 짐작)"
+            res.append(dict(e, flag="ok", delta=a, note=note))
+            res.append(dict(e, flag="ok", delta=d - a, note=note))
+        else:
+            res.append(e)
+    return res
 
 
 def _resolve_team_swaps(out: list[dict], window: float) -> None:

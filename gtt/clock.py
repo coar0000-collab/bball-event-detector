@@ -25,24 +25,27 @@ def crop_gray(frame: np.ndarray, roi, ref_size) -> np.ndarray:
 
 
 def states(ts, crops, gap_n: int = 2, diff_thr: int = 40, change_frac: float = 0.01, present_tol: int = 30,
-           present_min: float = 0.6) -> list[dict]:
-    """같은 크기 흑백 자르기들(시각 순) → 시각마다 {t_sec, change, present, state}. state: R(감) / S(멈춤) / ?(안 보임).
-    gap_n 칸 앞 자르기와 diff_thr 넘게 달라진 화소 비율이 change_frac 이상이면 R. 평소 모습(중앙값)에서 present_tol 안인
-    화소가 present_min 보다 적으면 그 화면은 스코어버그가 없는 것."""
+           present_min: float = 0.6, bright: int = 160, ink_min: float = 0.03, ink_max: float = 0.6) -> list[dict]:
+    """같은 크기 흑백 자르기들(시각 순) → 시각마다 {t_sec, change, present, ink, state}. state: R(감) / S(멈춤) / ?(안 보임).
+    gap_n 칸 앞 자르기와 diff_thr 넘게 달라진 화소 비율이 change_frac 이상이면 R. 시계가 보이는 화면만 잰다:
+    평소 모습(중앙값)에서 present_tol 안인 화소가 present_min 이상이고, 흰 숫자(밝기 bright 이상) 화소가 ink_min~ink_max.
+    흰 숫자 조건이 없으면 어두운 화면·로고 전환을 '시계 있음'으로 보고 그 변화를 감(R)으로 잘못 본다
+    (실제 KBA D201 346.5·D202 3803.5: 멈춘 시계 사이에 가짜 R 이 끼어 자유투를 야투로, 무작위로 뽑은 R 의 3~6%)."""
     stack = np.stack(crops).astype(np.int16)
     sub = stack[:: max(1, len(stack) // 400)]
     med = np.median(sub, axis=0)
     present = (np.abs(stack - med) <= present_tol).mean(axis=(1, 2))
+    ink = (stack >= bright).mean(axis=(1, 2))
+    seen = (present >= present_min) & (ink >= ink_min) & (ink <= ink_max)
     rows = []
     for i, t in enumerate(ts):
-        ok = present[i] >= present_min and i >= gap_n and present[i - gap_n] >= present_min
-        if ok:
+        if i >= gap_n and seen[i] and seen[i - gap_n]:
             ch = float((np.abs(stack[i] - stack[i - gap_n]) > diff_thr).mean())
             st = "R" if ch >= change_frac else "S"
         else:
             ch, st = float("nan"), "?"
         rows.append({"t_sec": round(float(t), 2), "change": round(ch, 4) if ch == ch else "", "present": round(float(present[i]), 3),
-                     "state": st})
+                     "ink": round(float(ink[i]), 3), "state": st})
     return rows
 
 
@@ -84,7 +87,7 @@ def seq(ts: np.ndarray, st: np.ndarray, t: float, before: int = 30, after: int =
 
 
 def ft_features(ts: np.ndarray, st: np.ndarray, t_event: float, min_lag: float = 3.0, max_lag: float = 20.0,
-                hold: float = 5.0) -> dict:
+                hold: float = 4.0) -> dict:
     """득점(점수판이 바뀐 시각 t_event) 하나의 시계 단서. 실제 득점은 점수판보다 min_lag~max_lag 초 먼저다.
     - stop_hold: t_event-min_lag 앞 hold 초가 모두 멈춤(S) 이면 True — 들어갈 수 있는 가장 늦은 순간 앞에도 시계가 멈춰 있었다.
     - run_frac: t_event-max_lag ~ t_event-min_lag 중 시계가 간 비율 (? 빼고).
