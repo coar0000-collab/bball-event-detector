@@ -10,6 +10,7 @@
 | 자유투 가르기 (점수 안 봄) | `clock-track` → `ft-guess` | 득점마다 경기 시계가 멈췄는지 → ft_guess FT/FG |
 | 팀 유니폼 색 묶음 | `team-colors` | 경기마다 한 번, 가슴 색 묶음 그림을 보고 팀 이름 적기 → auto-foot --team-colors |
 | 슛 순간 짐작 | `shot-moment` | 샷클록 칸이 감→멈춤(경기 시계는 감) = 공이 들어간 순간, 점수판 변화 앞 2~25초에서 가장 늦은 것 |
+| 확실할 때만 답하기 | `gate` | 자동 판정에 문턱값(공 길 3D·팀 색·라인과 거리 등)을 걸어 답함/넘김, 넘긴 것은 사람에게 |
 | 슛 발 위치 자동 | `auto-foot` | 림으로 날아가는 공 길을 거꾸로 따라가 공이 손을 떠난 사람(YOLOX ONNX, CPU)의 발 자리 → judge-shots 에 그대로 |
 | 코트 라인 캘리브레이션 | `calibrate` | `configs/calib.json` (화면 ↔ 코트 좌표 변환) |
 | 팬·줌 카메라 추적 | `track-court` | `out/court_track.npz` (프레임별 코트 변환) |
@@ -263,4 +264,6 @@ gtt compare --records "data/D3 기록지_1R-11R.xlsx" --game D101,D102,D103 \
 4. 스코어버그 점수 변화로 찾은 성공 슛 시각을 click-shots에 미리 띄워, 클릭할 장면으로 바로 이동
 
 **슛 순간 짐작 (`gtt shot-moment`).** 점수판은 실제 득점보다 늦게(KBA: 림 통과 뒤 2.9~24.6초, 중앙값 4~5초) 바뀌어 슛 시각으로 쓸 수 없습니다. 공이 들어가면 샷클록을 24 로 되돌리고 스로인을 코트 안 선수가 만질 때까지 세워 두는데, 경기 시계는 (4쿼터 마지막 2분 말고는) 계속 갑니다. 그래서 `gtt clock-track --roi <샷클록 칸>` 으로 샷클록 칸의 감·멈춤을 기록하고, `gtt shot-moment --game-clock G --shot-clock S --events E --time-col t_event --ft-col ft_guess` 가 득점마다 점수판 변화 앞 `--min-lag`~`--max-lag` 초에서 가장 늦은 '경기 시계 감, 샷클록 감 → 멈춤' 을 들어간 순간(made_t)으로, made_t − `--flight-s`(2초: 공이 림까지 ~1초 + 샷클록 되돌리는 조작 ~1초, KBA D201 로 정함)를 슛 시각(shot_t)으로 적습니다. 숫자는 읽지 않습니다. 샷클록 멈춤은 `--hold`(1초) 넘게 이어진 것만 쓰고(가짜 멈춤 빼기), 경기 시계도 멈춘 것은 `--both-stop` 일 때만 씁니다. KBA 샷클록 칸은 밝은 금색 바탕이라 `clock-track --ink-min 0.7 --ink-max 0.95` 로 잽니다. 실제 KBA: 사람이 찍은 슛 시각과 1초 안 D201 41/59, D202 35/48. 사람 손 없이 이어 붙이려면 이 슛 시각만 있는 줄(u, v 없음)을 `judge-shots --calib-only --img-dir C` 에 넣어 그 화면 코트 맞춤(shot_<t>.json)을 먼저 만들고, 이 슛 시각을 auto-foot 에 넣을 때는 `--pre-s 1.5` 로 앞을 넓게 보고, 공 길로 짐작한 손 떠난 시각이 슛 시각과 `--repick-s`(0.3초) 넘게 다르면 그 시각 화면의 사람들로 다시 고릅니다(auto_pick_s).
+
+**확실할 때만 답하기 (`gtt gate`).** 완전 자동 이어 붙이기에서 틀린 판정은 대부분 자동 발이 다른 사람을 찍은 경우입니다. `gtt gate --judged J --ft-col ft_guess` 는 자동 발로 판정한 judge-shots CSV 에 문턱값(모두 AND, 기본은 모두 꺼짐)을 걸어 확실한 줄만 답하고(`gate=answer`, `gate_points`) 나머지는 사람에게 넘깁니다(`gate=handover`, 까닭 `gate_why`). 쓸 수 있는 문: `--need-why flight3d`(3D 공 길로 고른 슈터만), `--need-team same`(팀 색이 득점 팀과 같음), `--max-perp`(공 바닥 자취에서 떨어진 거리), `--max-z-off`(그 자리 공 높이가 2.2m 에서 얼마나 먼지), `--max-3d-px`, `--min-flight-pts`, `--min-votes`, `--min-ff-score`, `--max-made-lag`, `--min-margin`(라인 가까우면 넘김), `--min-margin3`(3점이라고 답하려면 더 엄격히). 값은 한 경기로 정하고 다른 경기에는 한 번만 적용해 시험합니다. `--truth-col`(점수판 점수 차)이 있으면 답한 것 맞음/틀림과 같은 줄을 다 2점이라 적었을 때를 함께 냅니다.
 

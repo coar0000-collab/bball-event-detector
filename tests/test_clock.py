@@ -140,3 +140,35 @@ def test_states_bright_background_clock(tmp_path):
     assert all(r["state"] == "?" for r in CK.states(ts, crops))
     st = [r["state"] for r in CK.states(ts, crops, ink_min=0.5, ink_max=0.97)]
     assert st[4] == "R" and st[15] == "S", st
+
+
+def test_gate_answers_only_confident_rows(tmp_path, capsys):
+    import csv
+    from gtt import cli
+    rows = [  # t, ft, court_points, truth, auto_why, team, perp, margin
+        ("10", "FG", "2", "2", "flight3d", "same", "0.3", "-1.5"),   # 답함, 맞음
+        ("20", "FG", "3", "2", "flight", "same", "0.2", "0.8"),      # 2D 길이라 넘김 (틀릴 뻔)
+        ("30", "FG", "3", "3", "flight3d", "same", "0.4", "0.1"),    # 3점인데 라인 가까움 → 넘김
+        ("40", "FT", "", "1", "", "", "", ""),                       # 자유투 1점
+        ("50", "FG", "", "2", "", "", "", ""),                       # 판정 없음 → 넘김
+        ("60", "FG", "2", "2", "flight3d", "unknown", "0.1", "-3"),  # 팀 모름 → 넘김
+        ("70", "FG", "3", "3", "flight3d", "same", "", "1.2"),       # perp 빔 → 넘김
+    ]
+    p = tmp_path / "judged.csv"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_sec", "ft_guess", "court_points", "truth", "auto_why", "auto_team_match", "auto_ray_perp_m", "margin_m"])
+        w.writerows(rows)
+    out = tmp_path / "gated.csv"
+    cli.main(["gate", "--judged", str(p), "--ft-col", "ft_guess", "--truth-col", "truth", "--need-why", "flight3d",
+              "--need-team", "same", "--max-perp", "0.5", "--min-margin3", "0.3", "--out", str(out)])
+    got = {r["t_sec"]: (r["gate"], r["gate_why"], r["gate_points"]) for r in csv.DictReader(open(out, encoding="utf-8-sig"))}
+    assert got["10"] == ("answer", "ok", "2")
+    assert got["20"] == ("handover", "why_flight", "")
+    assert got["30"] == ("handover", "margin3", "")
+    assert got["40"] == ("answer", "ft", "1")
+    assert got["50"] == ("handover", "no_points", "")
+    assert got["60"] == ("handover", "team_unknown", "")
+    assert got["70"] == ("handover", "perp", "")
+    msg = capsys.readouterr().out
+    assert "답한 것 맞음 2 틀림 0" in msg and "다 2점이라 적으면 1 맞음" in msg

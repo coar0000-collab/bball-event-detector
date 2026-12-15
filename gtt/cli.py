@@ -299,6 +299,87 @@ def cmd_shot_moment(a):
     print(msg + ")")
 
 
+def _gate_row(r, a):
+    """한 줄을 문에 걸어 (답할지, 까닭). 필요한 값이 비면 넘김 — 짐작하지 않는다."""
+    def num(k):
+        try:
+            return float(r.get(k, ""))
+        except (TypeError, ValueError):
+            return None
+
+    if a.ft_col and str(r.get(a.ft_col, "")).upper() == "FT":
+        return True, "ft"
+    pts = num("court_points")
+    if pts is None:
+        return False, "no_points"
+    if a.need_why and str(r.get("auto_why", "")) not in a.need_why.split(","):
+        return False, f"why_{r.get('auto_why', '') or 'none'}"
+    if a.need_team and str(r.get("auto_team_match", "")) not in a.need_team.split(","):
+        return False, f"team_{r.get('auto_team_match', '') or 'none'}"
+    checks = [("auto_ray_perp_m", a.max_perp, lambda v, x: v <= x, "perp"),
+              ("auto_3d_px", a.max_3d_px, lambda v, x: v <= x, "fit3d"),
+              ("auto_flight_pts", a.min_flight_pts, lambda v, x: v >= x, "flight_pts"),
+              ("h_votes", a.min_votes, lambda v, x: v >= x, "votes"),
+              ("ff_score", a.min_ff_score, lambda v, x: v >= x, "ff_score"),
+              ("made_lag", a.max_made_lag, lambda v, x: v <= x, "lag")]
+    for k, x, ok, name in checks:
+        if x is None:
+            continue
+        v = num(k)
+        if v is None or not ok(v, x):
+            return False, name
+    if a.max_z_off is not None:
+        z = num("auto_ball_z_m")
+        if z is None or abs(z - a.z_ref) > a.max_z_off:
+            return False, "ball_z"
+    if a.min_margin is not None or a.min_margin3 is not None:
+        m = num("margin_m")
+        if m is None:
+            return False, "no_margin"
+        if a.min_margin is not None and abs(m) < a.min_margin:
+            return False, "margin"
+        if pts == 3 and a.min_margin3 is not None and m < a.min_margin3:
+            return False, "margin3"
+    return True, "ok"
+
+
+def cmd_gate(a):
+    """'확실할 때만 답하기': 자동 발로 판정한 judge-shots CSV 에 문턱값(모두 AND, 기본은 모두 꺼짐)을 걸어
+    gate = answer/handover, gate_why, gate_points(답한 줄만 court_points, 자유투는 1) 를 적는다. 넘긴 줄은 사람에게.
+    --truth-col(점수판 점수 차 1/2/3)이 있으면 답한 것 맞음/틀림·넘김 수와 '다 2점' 비교를 낸다."""
+    from . import scorecheck as SC
+
+    rows = SC.read_csv(a.judged)
+    out, why_n = [], {}
+    stats = {"answer": 0, "right": 0, "wrong": 0, "handover": 0, "all2_right": 0, "three": 0}
+    for r in rows:
+        r2 = dict(r)
+        out.append(r2)
+        ok, why = _gate_row(r, a)
+        why_n[why] = why_n.get(why, 0) + 1
+        is_ft = why == "ft"
+        r2["gate"] = "answer" if ok else "handover"
+        r2["gate_why"] = why
+        r2["gate_points"] = (1 if is_ft else int(float(r["court_points"]))) if ok else ""
+        stats["answer" if ok else "handover"] += 1
+        if ok and r2["gate_points"] == 3:
+            stats["three"] += 1
+        truth = r.get(a.truth_col, "") if a.truth_col else ""
+        if ok and truth not in ("", None):
+            right = int(float(truth)) == r2["gate_points"]
+            stats["right" if right else "wrong"] += 1
+            if not is_ft and int(float(truth)) == 2:
+                stats["all2_right"] += 1
+            if not right:
+                print(f"  틀림 {r.get('t_sec', '')} {r.get('team', '')}: 정답 {truth} 자동 {r2['gate_points']} ({why})")
+    _write_csv(a.out, out)
+    msg = (f"저장: {a.out} — 답함 {stats['answer']} (3점 {stats['three']}), 넘김 {stats['handover']}; "
+           + ", ".join(f"{k} {v}" for k, v in sorted(why_n.items())))
+    if a.truth_col:
+        msg += f"; 답한 것 맞음 {stats['right']} 틀림 {stats['wrong']} (답한 야투를 다 2점이라 적으면 {stats['all2_right']} 맞음)"
+    print(msg)
+
+
 # ---------------------------------------------------------------- calibrate
 def cmd_calibrate(a):
     spec = _spec(a.spec)
@@ -3274,6 +3355,24 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--hold", type=float, default=1.0, help="샷클록 멈춤이 이 초 넘게 이어진 것만 (0.5초 가짜 멈춤 빼기)")
     q.add_argument("--both-stop", action="store_true", help="경기 시계가 간 것이 없으면 둘 다 멈춘 것도 (4쿼터 마지막 2분, 파울과 헷갈림)")
     q.add_argument("--out", default="out/shot_moment.csv")
+
+    q = add("gate", cmd_gate, "확실할 때만 답하기: 자동 판정 CSV 에 문턱값을 걸어 답함/넘김 (값은 한 경기로 정하고 다른 경기로 시험)")
+    q.add_argument("--judged", required=True, help="자동 발로 판정한 judge-shots CSV (auto-foot 열 포함)")
+    q.add_argument("--ft-col", default=None, help="이 열이 FT 인 줄은 자유투로 1점 답함 (예: ft_guess)")
+    q.add_argument("--truth-col", default=None, help="정답 점수 열(점수판 점수 차) — 있으면 맞음/틀림을 셈")
+    q.add_argument("--need-why", default=None, help="auto_why 가 이 중 하나일 때만 (쉼표, 예: flight3d)")
+    q.add_argument("--need-team", default=None, help="auto_team_match 가 이 중 하나일 때만 (예: same)")
+    q.add_argument("--max-perp", type=float, default=None, help="auto_ray_perp_m 이 이 m 이하일 때만")
+    q.add_argument("--max-z-off", type=float, default=None, help="|auto_ball_z_m - --z-ref| 가 이 m 이하일 때만")
+    q.add_argument("--z-ref", type=float, default=2.2)
+    q.add_argument("--max-3d-px", type=float, default=None, help="auto_3d_px 가 이 px 이하일 때만")
+    q.add_argument("--min-flight-pts", type=float, default=None, help="auto_flight_pts 가 이 이상일 때만")
+    q.add_argument("--min-votes", type=float, default=None, help="h_votes 가 이 이상일 때만")
+    q.add_argument("--min-ff-score", type=float, default=None, help="ff_score(화면 일치율)가 이 이상일 때만")
+    q.add_argument("--max-made-lag", type=float, default=None, help="made_lag(샷클록 멈춤→점수판) 가 이 초 이하일 때만")
+    q.add_argument("--min-margin", type=float, default=None, help="|margin_m| 이 이 m 이상일 때만 (라인 가까우면 넘김)")
+    q.add_argument("--min-margin3", type=float, default=None, help="3점이라고 답하려면 margin_m 이 이 m 이상")
+    q.add_argument("--out", default="out/gated.csv")
 
     q = add("ft-guess", cmd_ft_guess, "득점마다 경기 시계로 자유투/야투 가르기 (점수 차 안 봄)")
     q.add_argument("--clock", required=True, help="clock-track 결과 CSV")
