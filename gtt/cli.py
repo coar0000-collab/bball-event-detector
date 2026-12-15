@@ -179,6 +179,75 @@ def cmd_scorebug_read(a):
     print(f"저장: {a.out}  (점수 변화 {len(events)}건, 정상 {ok}건, 확인 필요 {len(events) - ok}건)")
 
 
+# ---------------------------------------------------------------- 경기 시계 (자유투 단서)
+def _clock_roi(a):
+    if a.roi:
+        roi = [int(float(x)) for x in a.roi.split(",")]
+        ref = tuple(int(x) for x in a.ref_size.lower().split("x"))
+        return roi, ref
+    cfg = SB.ScorebugConfig.load(a.config)
+    if "clock" not in cfg.rois:
+        raise SystemExit(f"{a.config} 에 rois.clock(경기 시계 칸 [x, y, w, h])이 없습니다. --roi 로 주세요.")
+    return cfg.rois["clock"], cfg.reference_size
+
+
+def cmd_clock_track(a):
+    """스코어버그 경기 시계 칸이 1초 사이에 바뀌는지(감/멈춤)를 영상 전체에서 기록한다. 숫자·점수는 읽지 않는다."""
+    from . import clock as CK
+
+    roi, ref = _clock_roi(a)
+    rows = CK.track(Video(a.video), roi, ref, step=a.step, gap=a.gap, start=a.start, end=a.end, change_frac=a.change_frac)
+    _write_csv(a.out, rows)
+    n = len(rows)
+    cnt = {k: sum(1 for r in rows if r["state"] == k) for k in "RS?"}
+    ch = np.array([r["change"] for r in rows if r["change"] != ""], float)
+    print(f"저장: {a.out} ({n}개, 감 {cnt['R']} / 멈춤 {cnt['S']} / 안 보임 {cnt['?']})")
+    if len(ch):  # 감·멈춤이 두 무리로 갈리는지 (멈춤은 0 근처, 감은 숫자 하나 바뀐 만큼)
+        qs = np.percentile(ch, [10, 25, 40, 50, 60, 75, 90])
+        print("바뀐 화소 비율 분포 10/25/40/50/60/75/90%: " + " ".join(f"{q:.4f}" for q in qs) + f" (문턱 {a.change_frac})")
+
+
+def cmd_ft_guess(a):
+    """득점마다 경기 시계 단서로 자유투/야투를 가른다 (점수 차는 안 봄).
+
+    점수판이 바뀐 시각(--time-col)보다 min_lag 초 앞(들어갈 수 있는 가장 늦은 순간) 직전 hold 초 동안 시계가 멈춰 있었으면
+    자유투(FT). 야투는 들어가는 순간 시계가 가고 있다. --shot-col(사람이 찍은 슛 순간)이 있으면 그 0.5초 앞 시계 상태도
+    적는다(단서 자체가 맞는지 보는 용도). CSV 에 zone 열이 있으면(FT 표시) 맞춘 수를 센다."""
+    from . import clock as CK
+    from . import scorecheck as SC
+
+    ts, st = CK.load(a.clock)
+    rows = SC.read_csv(a.events)
+    out, conf = [], {}
+    for r in rows:
+        r2 = dict(r)
+        try:
+            te = float(r[a.time_col])
+        except (KeyError, TypeError, ValueError):
+            out.append(r2)
+            continue
+        f = CK.ft_features(ts, st, te, min_lag=a.min_lag, max_lag=a.max_lag, hold=a.hold)
+        r2.update(f)
+        r2["ft_guess"] = "FT" if f["clock_stop_hold"] else "FG"
+        if a.shot_col and r.get(a.shot_col, "") not in ("", None):
+            r2["clock_at_shot"] = CK.state_at(ts, st, float(r[a.shot_col]) - 0.5)
+        if "zone" in r:
+            lab = "FT" if str(r.get("zone", "")).upper() == "FT" else "FG"
+            conf[(lab, r2["ft_guess"])] = conf.get((lab, r2["ft_guess"]), 0) + 1
+            r2["ft_label"] = lab
+        out.append(r2)
+    _write_csv(a.out, out)
+    print(f"저장: {a.out} ({len(out)}개)")
+    if conf:
+        ok = conf.get(("FT", "FT"), 0) + conf.get(("FG", "FG"), 0)
+        tot = sum(conf.values())
+        print(f"라벨 대비: 맞음 {ok}/{tot} — 자유투 {conf.get(('FT', 'FT'), 0)}/{conf.get(('FT', 'FT'), 0) + conf.get(('FT', 'FG'), 0)}"
+              f", 야투 {conf.get(('FG', 'FG'), 0)}/{conf.get(('FG', 'FG'), 0) + conf.get(('FG', 'FT'), 0)}")
+        for r in out:
+            if r.get("ft_label") and r.get("ft_guess") and r["ft_label"] != r["ft_guess"]:
+                print(f"  틀림 {r.get(a.time_col)} {r.get('team', '')}: 라벨 {r['ft_label']} 추정 {r['ft_guess']}  {r['clock_seq']}")
+
+
 # ---------------------------------------------------------------- calibrate
 def cmd_calibrate(a):
     spec = _spec(a.spec)
@@ -2637,6 +2706,28 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--stable-n", type=int, default=3)
     q.add_argument("--out", default="out/score_events.csv")
     q.add_argument("--raw", default=None, help="프레임별 판독값 CSV (디버그용)")
+
+    q = add("clock-track", cmd_clock_track, "스코어버그 경기 시계가 가는지/멈췄는지 기록 (자유투 단서, 숫자는 안 읽음)")
+    q.add_argument("--video", required=True)
+    q.add_argument("--roi", default=None, help="경기 시계 칸 x,y,w,h (--ref-size 기준). 없으면 --config 의 rois.clock")
+    q.add_argument("--ref-size", default="1280x720")
+    q.add_argument("--config", default="configs/scorebug.json")
+    q.add_argument("--step", type=float, default=0.5)
+    q.add_argument("--gap", type=float, default=1.0, help="몇 초 앞 화면과 비교할지 (시계가 가면 1초에 숫자가 반드시 바뀜)")
+    q.add_argument("--change-frac", type=float, default=0.01, help="바뀐 화소가 시계 칸의 이 비율 이상이면 감 (합성: 멈춤 0, 감 0.022~)")
+    q.add_argument("--start", type=float, default=0.0)
+    q.add_argument("--end", type=float, default=None)
+    q.add_argument("--out", default="out/clock.csv")
+
+    q = add("ft-guess", cmd_ft_guess, "득점마다 경기 시계로 자유투/야투 가르기 (점수 차 안 봄)")
+    q.add_argument("--clock", required=True, help="clock-track 결과 CSV")
+    q.add_argument("--events", required=True, help="득점 CSV (점수판이 바뀐 시각 열 필요)")
+    q.add_argument("--time-col", default="t_sec", help="점수판이 바뀐 시각 열")
+    q.add_argument("--shot-col", default=None, help="사람이 찍은 슛 순간 열 (있으면 그때 시계 상태도 적음)")
+    q.add_argument("--min-lag", type=float, default=3.0, help="점수판은 실제 득점보다 최소 몇 초 늦게 바뀌나")
+    q.add_argument("--max-lag", type=float, default=20.0)
+    q.add_argument("--hold", type=float, default=5.0, help="그 앞 몇 초 동안 멈춰 있어야 자유투로 볼지")
+    q.add_argument("--out", default="out/ft_guess.csv")
 
     q = add("calibrate", cmd_calibrate, "코트 랜드마크를 클릭해 화면↔코트 변환 저장")
     q.add_argument("--video")

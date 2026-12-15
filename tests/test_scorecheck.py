@@ -167,3 +167,19 @@ def test_misread_detour_is_merged():
     # 진짜 큰 정정(경기 시작 전 7:7 → 0:0)은 뒤따르는 짝이 없으므로 그대로 둔다
     alone = SC.resolve_corrections([ev(143, "home", -7, "correction"), ev(200, "home", 2)])
     assert [e["flag"] for e in alone] == ["correction", "ok"]
+
+
+def test_score_given_to_wrong_team_is_moved():
+    """기록원이 한 팀 득점을 다른 팀에 올렸다가 바로잡으면(실제 KBA D202 4459.0 → 4478.5: 모어 -2·제이크루 +2 동시)
+    잘못 올린 +2 는 취소, 바로잡은 +2 는 진짜 득점으로 처음 올린 시각에 둔다."""
+    events = [ev(4400, "away", 2), ev(4459, "home", 2), ev(4478.5, "home", -2, "correction"), ev(4478.5, "away", 2, "check"),
+              ev(4500, "home", 1)]
+    fixed = SC.resolve_corrections(events)
+    got = [(e["team"], float(e["t_sec"]), int(e["delta"]), e["flag"]) for e in fixed]
+    assert got[1][3] == "reverted" and got[2][3] == "merged"
+    assert got[3] == ("away", 4459.0, 2, "ok") and "바로잡음" in fixed[3]["note"]
+    assert got[0][3] == "ok" and got[4][3] == "ok"
+    assert SC.resolve_corrections(fixed) == fixed
+    # 짝(같은 순간 다른 팀 -2)이 없으면 그대로 check
+    lone = SC.resolve_corrections([ev(10, "away", 2, "check")])
+    assert lone[0]["flag"] == "check"

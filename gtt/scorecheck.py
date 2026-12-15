@@ -101,7 +101,39 @@ def resolve_corrections(rows: list[dict], window: float = 30.0, lookback: float 
                     out[q]["flag"] = "reverted"
                     out[q]["note"] = f"늦은 정정({e.get('time', round(t, 1))} {d:+d})으로 취소"
                 e["flag"] = "merged"
+    _resolve_team_swaps(out, window)
     return out
+
+
+def _resolve_team_swaps(out: list[dict], window: float) -> None:
+    """득점을 다른 팀에 올렸다가 바로잡음: 한 팀 -d 와 다른 팀 +d 가 같은 순간에 바뀌고(점수판 판독은 check 로 둠),
+    -d 가 그 팀 직전 +d 를 취소한 것이면(reverted) +d 는 진짜 득점이다 → ok, 시각은 처음 잘못 올린 순간으로.
+    실제 KBA D202 4459.0: 제이크루 득점을 모어에 +2 로 올렸다가 4478.5 에 모어 -2·제이크루 +2 로 고침."""
+    from .video import fmt_time
+
+    for b in out:
+        try:
+            d = int(b["delta"])
+        except (KeyError, ValueError):
+            continue
+        if b.get("flag") != "check" or not 1 <= d <= 3:
+            continue
+        tb = float(b["t_sec"])
+        fix = next((x for x in out if x is not b and x["team"] != b["team"] and x.get("flag") == "merged"
+                    and int(x["delta"]) == -d and abs(float(x["t_sec"]) - tb) <= 1.0), None)
+        if fix is None:
+            continue
+        wrong = [x for x in out if x["team"] == fix["team"] and x.get("flag") == "reverted" and int(x["delta"]) == d
+                 and 0 <= float(fix["t_sec"]) - float(x["t_sec"]) <= window]
+        if not wrong:
+            continue
+        w = max(wrong, key=lambda x: float(x["t_sec"]))
+        b["flag"] = "ok"
+        b["note"] = f"다른 팀에 올렸다 바로잡음 (점수판 {b.get('time', tb)} → 처음 올린 {w.get('time', w['t_sec'])})"
+        b["t_sec"] = w["t_sec"]
+        if "time" in b:
+            b["time"] = fmt_time(float(w["t_sec"]))
+        w["note"] = f"다른 팀 득점을 잘못 올림 → {b['team']} 로 옮김"
 
 
 def shot_points(row: dict) -> int | None:
