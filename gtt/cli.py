@@ -262,17 +262,27 @@ def cmd_shot_moment(a):
     tg, sg = CK.load(a.game_clock)
     tsc, ssc = CK.load(a.shot_clock)
     out, diffs, how = [], [], {}
-    for r in SC.read_csv(a.events):
+    rows = SC.read_csv(a.events)
+
+    def t_of(r):
+        try:
+            return float(r[a.time_col])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    used = []  # (점수판 시각, 쓴 멈춘 순간): 앞 득점이 쓴 멈춤은 다음 득점이 못 씀 (같은 순간 바뀐 득점끼리는 예외)
+    for r in sorted(rows, key=lambda r: (t_of(r) is None, t_of(r) or 0.0)):
         r2 = dict(r)
         out.append(r2)
-        try:
-            te = float(r[a.time_col])
-        except (KeyError, TypeError, ValueError):
+        te = t_of(r)
+        if te is None:
             continue
         if a.ft_col and str(r.get(a.ft_col, "")).upper() == "FT":
             continue
         f = CK.made_moment(tg, sg, tsc, ssc, te, min_lag=a.min_lag, max_lag=a.max_lag, gap=a.gap, hold=a.hold,
-                           both_stop=a.both_stop)
+                           both_stop=a.both_stop, used=[m for e, m in used if te - e > 1.0])
+        if f["made_t"] != "":
+            used.append((te, f["made_t"]))
         r2.update(f)
         r2["shot_t"] = "" if f["made_t"] == "" else round(f["made_t"] - a.flight_s, 2)
         how[f["made_how"]] = how.get(f["made_how"], 0) + 1

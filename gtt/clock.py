@@ -109,31 +109,35 @@ def ft_features(ts: np.ndarray, st: np.ndarray, t_event: float, min_lag: float =
 
 def made_moment(ts_g: np.ndarray, st_g: np.ndarray, ts_s: np.ndarray, st_s: np.ndarray, t_event: float,
                 min_lag: float = 2.0, max_lag: float = 25.0, gap: float = 1.0, hold: float = 1.0,
-                both_stop: bool = False) -> dict:
+                both_stop: bool = False, used=()) -> dict:
     """야투 득점(점수판이 바뀐 시각 t_event) 의 들어간 순간 짐작: 샷클록 칸이 가다가(R) 멈춘(S) 때.
     공이 들어가면 샷클록을 24 로 되돌리고 스로인을 코트 안 선수가 만질 때까지 세워 둔다. 경기 시계는 (4쿼터 마지막 2분 말고는)
     계속 가므로 '경기 시계 R, 샷클록 R→S' 가 들어간 순간의 표시다(파울·바이얼레이션은 경기 시계도 멈춤). 점수판은 실제 득점보다
     2.9~24.6초 늦게 바뀐다(실제 KBA D201·D202, 림 통과 기준) — 그래서 t_event-max_lag ~ t_event-min_lag 에서 가장 늦은 것.
     상태는 gap 초 앞 화면과 비교한 것이라 처음 S 가 보인 때보다 gap 초쯤 앞이 멈춘 순간이다.
     멈춤이 hold 초 넘게 이어진 것만 (되돌린 뒤 스로인까지 3~5초 섬; 0.5초짜리 가짜 멈춤 빼기 — 실제 KBA D201 181.0 등).
+    멈춤 길이는 창으로 자르지 않은 전체 기록에서 잰다 (창 끝에 걸린 멈춤이 한 칸만 남아 빠지던 것 — D201 3255.9 등).
+    used: 앞 득점이 이미 쓴 멈춘 순간들 — 0.5초 안이면 건너뛴다 (같은 멈춤을 두 득점이 고름 — D201 4259.5 가 9초 앞
+    4247.0 의 멈춤을 골랐다).
     both_stop: 경기 시계도 멈춘 것을 경기 시계가 간 것이 없을 때만 대신 쓸지 (4쿼터 마지막 2분; 파울과 헷갈려 기본 끔).
     반환 {made_t, made_how(game_run / both_stop / none), made_lag(t_event-made_t)}."""
     lo, hi = t_event - max_lag, t_event - min_lag
-    m = (ts_s >= lo - gap) & (ts_s <= hi + gap)
-    t, s = ts_s[m], st_s[m]
     step = float(np.median(np.diff(ts_s))) if len(ts_s) > 1 else 0.5
+    idx = np.flatnonzero((ts_s >= lo - gap) & (ts_s <= hi + gap))
     found = []
-    for i in range(1, len(t)):
-        if s[i] == "S" and s[i - 1] == "R":
-            tm = float(t[i] - gap)
-            j = i
-            while j + 1 < len(t) and s[j + 1] == "S":
-                j += 1
-            if t[j] - t[i] + step + 1e-9 < hold:  # 멈춤이 짧다 — 가짜 멈춤 (칸 하나 = step 초)
-                continue
-            if lo <= tm <= hi:
-                g = state_at(ts_g, st_g, float(t[i]))
-                found.append((tm, "game_run" if g == "R" else "both_stop"))
+    for i in idx:
+        if i < 1 or not (st_s[i] == "S" and st_s[i - 1] == "R"):
+            continue
+        tm = float(ts_s[i] - gap)
+        if not lo <= tm <= hi or any(abs(tm - u) <= 0.5 for u in used):
+            continue
+        j = i
+        while j + 1 < len(ts_s) and st_s[j + 1] == "S":
+            j += 1
+        if ts_s[j] - ts_s[i] + step + 1e-9 < hold:  # 멈춤이 짧다 — 가짜 멈춤 (칸 하나 = step 초)
+            continue
+        g = state_at(ts_g, st_g, float(ts_s[i]))
+        found.append((tm, "game_run" if g == "R" else "both_stop"))
     run = [f for f in found if f[1] == "game_run"]
     pick = run[-1] if run else (found[-1] if found and both_stop else None)
     if pick is None:

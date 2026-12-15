@@ -89,6 +89,11 @@ def test_made_moment_from_shot_clock_stop_while_game_clock_runs():
     shot2[ts == 25.0] = "S"  # 25.0 한 칸만 S
     f = CK.made_moment(ts, game, ts, shot2, t_event=28.0)
     assert f["made_t"] == 20.0, f
+    # 창 끝(hi)에 걸린 멈춤도 길이는 전체 기록에서 잰다: 점수판이 멈춤 시작 2.5초 뒤 바뀌면 창 안엔 한 칸뿐
+    f = CK.made_moment(ts, game, ts, shot, t_event=23.0, min_lag=2.0)
+    assert f["made_t"] == 20.0, f
+    # 앞 득점이 쓴 멈춤은 못 씀
+    assert CK.made_moment(ts, game, ts, shot, t_event=25.0, used=[20.0])["made_how"] == "none"
     # 창 안에 없으면 비움
     assert CK.made_moment(ts, game, ts, shot, t_event=10.0)["made_how"] == "none"
 
