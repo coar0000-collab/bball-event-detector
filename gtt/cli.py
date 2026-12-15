@@ -2240,11 +2240,15 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_
             crops = [_rim_crop(q, geo["mid"], ref.shape, a.crop) for _, q in rims]
     labs = [DT.torso_lab(ref, p) for p in people]
     n_team = ""
-    if team_of is not None and team:
-        keep = [i for i, lab in enumerate(labs) if lab is not None and team_of(lab) == team]
+    team_cls = [None if lab is None else team_of(lab) for lab in labs] if team_of is not None and team else None
+    if team_cls is not None:
+        # 기본: 상대 팀 색이 분명한 사람만 뺀다(이름 없는 묶음 — 심판·섞인 것 — 과 색을 못 잰 사람은 남김).
+        # --team-strict: 득점 팀 색인 사람만. (실제 KBA 5판 strict: 상대 팀 오류 15 → 1 이지만 진짜 슈터가 자기 팀 묶음에
+        # 든 것이 D202 19/40 뿐이라 찾음 48 → 31)
+        keep = [i for i, c in enumerate(team_cls) if (c == team if a.team_strict else c in (team, None))]
         n_team = len(keep)
-        people, labs = [people[i] for i in keep], [labs[i] for i in keep]
-    res = {"shooter": None, "why": "", "tau": None, "cands": [], "labs": labs}
+        people, labs, team_cls = [people[i] for i in keep], [labs[i] for i in keep], [team_cls[i] for i in keep]
+    res = {"shooter": None, "why": "", "tau": None, "cands": [], "labs": labs, "team_cls": team_cls, "people": people}
     r_ball = geo.get("ball_r") if geo is not None else None
     r_range = (max(1.5, 0.5 * r_ball), 2.0 * r_ball + 2) if r_ball else (2.0, 14.0)
 
@@ -2379,12 +2383,15 @@ def _team_pick(entries, min_share: float = 0.6, min_votes: int = 3):
 
 
 def _load_team_colors(path):
-    """team-colors JSON ({"clusters": [[L, a, b], ...], "teams": {"팀 이름": 묶음 번호}}) → 유니폼 색 Lab → 팀 이름(또는 None:
-    심판 등 이름 없는 묶음)."""
+    """team-colors JSON ({"clusters": [[L, a, b], ...], "teams": {"팀 이름": 묶음 번호 또는 [번호, ...]}}) → 유니폼 색 Lab →
+    팀 이름(또는 None: 심판·두 팀이 섞인 묶음처럼 이름 없는 묶음). 한 팀 유니폼이 두 묶음으로 갈릴 수 있어 여러 번호를 받는다."""
     d = json.loads(Path(path).read_text(encoding="utf-8"))
     cen = np.array(d["clusters"], float)
-    name = {int(v): k for k, v in d.get("teams", {}).items()}
-    if len(name) < 2:
+    name = {}
+    for k, v in d.get("teams", {}).items():
+        for i in (v if isinstance(v, list) else [v]):
+            name[int(i)] = k
+    if len(set(name.values())) < 2:
         sys.exit(f"{path}: teams 에 두 팀 이름과 묶음 번호를 적어 주세요 (예: {{\"홈\": 0, \"어웨이\": 1}})")
 
     def team_of(lab):
@@ -2523,6 +2530,9 @@ def cmd_auto_foot(a):
         r, r2, t, geo, res = e["r"], e["r2"], e["t"], e["geo"], e["res"]
         shooter, why, tau = res["shooter"], res["why"], res["tau"]
         r2.update(res["info"])
+        if res.get("team_cls") is not None and shooter is not None:
+            c = next((tc for p, tc in zip(res["people"], res["team_cls"]) if p is shooter), None)
+            r2["auto_team_match"] = "same" if c == e["team"] else "unknown"
         if shooter is not None and (shooter.box[3] - shooter.box[1]) > a.max_h * raw_v.height:
             shooter, why = None, "closeup"
         how[why] = how.get(why, 0) + 1
@@ -3319,7 +3329,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--court-margin", type=float, default=1.0, help="--calib-dir: 발이 코트 밖 이 m 넘는 사람은 슈터 후보에서 뺌")
     q.add_argument("--hold-fallback", action="store_true", help="공 길을 못 맞추면 슛 화면 한 장에서 공 든 사람 (정확도 낮음)")
     q.add_argument("--fit3d-px", type=float, default=8.0, help="--calib-dir: 3D 공 길(림·중력) 화면 오차가 이 px 안이면 3D 로 슈터 고름")
-    q.add_argument("--team-colors", default=None, help="team-colors JSON (teams 를 채운 것): 득점 팀(team 열) 유니폼 색인 사람만 후보")
+    q.add_argument("--team-colors", default=None,
+                   help="team-colors JSON (teams 를 채운 것): 상대 팀(team 열이 아닌 팀) 유니폼 색이 분명한 사람은 후보에서 뺌")
+    q.add_argument("--team-strict", action="store_true", help="--team-colors: 득점 팀 색인 사람만 후보 (이름 없는 묶음도 뺌)")
     q.add_argument("--no-motion-balls", action="store_true", help="움직이는 주황 덩어리(모델 없이)를 공 후보로 더하지 않음")
     q.add_argument("--max-speed", type=float, default=13.0,
                    help="--calib-dir: 3D 공 길의 림에서 빠르기 상한 m/s (실제 슛 3~9, KBA 가짜 길 46·67)")

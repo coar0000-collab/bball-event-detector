@@ -274,7 +274,7 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
     assert (320, 320) in shapes  # 림 주변을 원본 해상도로 잘라 검출
     assert rows[1]["auto_why"] == "no_calib" and rows[1]["u"] == ""
 
-    # 팀 색: 같은 슛을 어웨이(남색) 득점이라고 하면 남색 D2 만 후보 → D2 (팀 색이 슈터 고르기를 바꾼다)
+    # 팀 색: 같은 슛을 어웨이(남색) 득점이라고 하면 흰색 A2 가 빠져 D2 (팀 색이 슈터 고르기를 바꾼다)
     lab = lambda bgr: cv2.cvtColor(np.uint8([[bgr]]), cv2.COLOR_BGR2LAB)[0, 0].astype(float).tolist()
     tc = tmp_path / "tc.json"
     tc.write_text(json.dumps({"clusters": [lab(white), lab(navy), lab((128, 128, 128))], "teams": {"home": 0, "away": 1}}))
@@ -287,8 +287,16 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
               "--calib-dir", str(cal), "--crop", "320", "--team-colors", str(tc), "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
-    assert rows[0]["auto_team_people"] == "1" and (float(rows[0]["u"]), float(rows[0]["v"])) == tuple(round(v, 1) for v in A2.foot), txt
-    assert rows[1]["auto_team_people"] == "1" and (float(rows[1]["u"]), float(rows[1]["v"])) == tuple(round(v, 1) for v in D2.foot), txt
+    # 기본은 상대 팀 색이 분명한 사람만 뺌: 홈 득점이면 D2(남색) 빠지고 A2·B2(색 애매) 남음
+    assert rows[0]["auto_team_people"] == "2" and (float(rows[0]["u"]), float(rows[0]["v"])) == tuple(round(v, 1) for v in A2.foot), txt
+    assert rows[1]["auto_team_people"] == "2" and (float(rows[1]["u"]), float(rows[1]["v"])) == tuple(round(v, 1) for v in D2.foot), txt
+    # 기본(상대 색만 뺌): B2 처럼 색이 애매한(이름 없는 회색 묶음) 사람은 남는다. --team-strict 는 득점 팀 색만.
+    assert rows[1]["auto_team_match"] == "same"
+    cli.main(["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
+              "--calib-dir", str(cal), "--crop", "320", "--team-colors", str(tc), "--team-strict", "--out", str(out)])
+    capsys.readouterr()
+    strict = list(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert strict[0]["auto_team_people"] == "1" and strict[1]["auto_team_people"] == "1"
 
 
 def HG_court(H, u, v):
