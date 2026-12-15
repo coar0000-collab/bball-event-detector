@@ -2279,7 +2279,8 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None) -> di
             if geo.get("cam") is not None:
                 lens = geo["lens"]
                 obs = [(pts[i][0], *lens.undistort_pts([pts[i][1:]])[0]) for i in inl]
-                bf = CAM.ballistic_fit(CAM.proj_matrix(geo["cam"]), obs, geo["rims3d"][side], (t_first + 0.1, t_last + 0.8))
+                bf = CAM.ballistic_fit(CAM.proj_matrix(geo["cam"]), obs, geo["rims3d"][side], (t_first + 0.1, t_last + 0.8),
+                                       max_speed=a.max_speed)
                 if bf is not None:
                     w3, T3, err3 = bf
                     info.update({"auto_3d_px": round(err3, 1), "auto_speed_ms": round(float(np.linalg.norm(w3)), 1)})
@@ -3205,6 +3206,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--court-margin", type=float, default=1.0, help="--calib-dir: 발이 코트 밖 이 m 넘는 사람은 슈터 후보에서 뺌")
     q.add_argument("--hold-fallback", action="store_true", help="공 길을 못 맞추면 슛 화면 한 장에서 공 든 사람 (정확도 낮음)")
     q.add_argument("--fit3d-px", type=float, default=8.0, help="--calib-dir: 3D 공 길(림·중력) 화면 오차가 이 px 안이면 3D 로 슈터 고름")
+    q.add_argument("--max-speed", type=float, default=13.0,
+                   help="--calib-dir: 3D 공 길의 림에서 빠르기 상한 m/s (실제 슛 3~9, KBA 가짜 길 46·67)")
     q.add_argument("--back", type=float, default=0.6, help="2D 공 길을 처음 잡힌 때부터 거꾸로 몇 초까지 따라갈지")
     q.add_argument("--team-color", action="store_true",
                    help="--calib-dir: 유니폼 가슴 색을 두 묶음으로 나눠 팀(team 열)마다 3D 로 고른 슈터 다수결로 팀 색을 정하고, 득점 팀 후보만")

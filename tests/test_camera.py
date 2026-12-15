@@ -22,7 +22,8 @@ def _cam(f=1400.0, pos=(14.0, -9.0, 7.5), look=(8.0, 7.5, 0.0), w=1280, h=720):
 def test_camera_from_floor_homography_projects_rim():
     """바닥 H 하나에서 초점 거리·카메라 위치를 되찾아 높이 3.05m 림을 화면에 찍는다 (득점 순간 찾기에 림 자리가 필요)."""
     for f, pos, look in [(1400.0, (14.0, -9.0, 7.5), (8.0, 7.5, 0.0)), (2600.0, (14.0, -12.0, 9.0), (4.0, 7.0, 0.0)),
-                         (900.0, (10.0, -6.0, 5.0), (20.0, 8.0, 0.0))]:
+                         (900.0, (10.0, -6.0, 5.0), (20.0, 8.0, 0.0)),
+                         (1400.0, (18.0, -4.0, 5.0), (27.0, 9.0, 0.0))]:  # 오른쪽 골대, 코트 원점이 카메라 뒤 (실제 KBA)
         K, R, t, H = _cam(f, pos, look)
         cam = CAM.from_homography(H, (720, 1280))
         assert cam is not None and abs(cam.f - f) / f < 0.01, (f, cam and cam.f)
@@ -31,6 +32,11 @@ def test_camera_from_floor_homography_projects_rim():
             rx = FIBA.rim_from_baseline if side == "left" else FIBA.length - FIBA.rim_from_baseline
             q = K @ (R @ np.array([rx, 7.5, 3.05]) + t)
             assert np.hypot(*(CAM.rim_point(cam, FIBA, side) - q[:2] / q[2])) < 1.0
+            if q[2] > 0:
+                assert (CAM.proj_matrix(cam) @ np.array([rx, 7.5, 3.05, 1.0]))[2] > 0, (pos, look, side)
+        for x, y in ((5.0, 3.0), (23.0, 10.0), (14.0, 7.5)):  # 카메라 깊이 부호까지 같게 (앞/뒤)
+            true_z = (R @ np.array([x, y, 0.0]) + t)[2]
+            assert np.sign((CAM.proj_matrix(cam) @ np.array([x, y, 0.0, 1.0]))[2]) == np.sign(true_z), (pos, look, x, y)
         # 바닥 점은 H 와 같은 자리
         p = cam.project([[5.0, 3.0, 0.0]])[0]
         q = H @ np.array([5.0, 3.0, 1.0])
@@ -42,12 +48,15 @@ def test_ballistic_fit_recovers_3d_shot_and_shooter():
     슈터(앞의 수비·뒤의 사람 아님)를 고른다."""
     from gtt import detect as DT
 
-    K, R, t, H = _cam(1400.0, (14.0, -9.0, 7.5), (6.0, 7.5, 0.0))
-    cam = CAM.from_homography(H, (720, 1280))
-    P = CAM.proj_matrix(cam)
-    rim = np.array([FIBA.rim_from_baseline, 7.5, 3.05])
     rng = np.random.default_rng(0)
-    for start in [(8.0, 5.0), (2.0, 1.2), (4.5, 12.0)]:  # 윙 3점, 코너, 먼 쪽
+    for pos, look, rx, start in [((14.0, -9.0, 7.5), (6.0, 7.5, 0.0), FIBA.rim_from_baseline, (8.0, 5.0)),  # 윙 3점
+                                 ((14.0, -9.0, 7.5), (6.0, 7.5, 0.0), FIBA.rim_from_baseline, (2.0, 1.2)),  # 코너
+                                 ((14.0, -9.0, 7.5), (6.0, 7.5, 0.0), FIBA.rim_from_baseline, (4.5, 12.0)),  # 먼 쪽
+                                 ((18.0, -4.0, 5.0), (27.0, 9.0, 0.0), FIBA.length - FIBA.rim_from_baseline, (20.0, 6.0))]:
+        K, R, t, H = _cam(1400.0, pos, look)  # 마지막: 오른쪽 골대, 코트 원점이 카메라 뒤
+        cam = CAM.from_homography(H, (720, 1280))
+        P = CAM.proj_matrix(cam)
+        rim = np.array([rx, 7.5, 3.05])
         p0 = np.array([start[0], start[1], 2.4])
         T = 1.0
         vz = (3.05 - 2.4 + 0.5 * 9.81 * T * T) / T

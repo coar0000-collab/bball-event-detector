@@ -59,7 +59,11 @@ def from_homography(H: np.ndarray, shape, cx: float | None = None, cy: float | N
     K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.0]])
     A = np.linalg.inv(K) @ H
     lam = 2.0 / (np.linalg.norm(A[:, 0]) + np.linalg.norm(A[:, 1]))
-    if (lam * A[:, 2])[2] < 0:  # 코트가 카메라 앞(+z)에 있게
+    # 부호: 화면에 보이는 바닥(화면 아래 가운데)이 카메라 앞(+z)에 있게. 그 바닥 점 p = H⁻¹ m / (H⁻¹ m)[2] 의 카메라 깊이는
+    # lam / (H⁻¹ m)[2]. 코트 원점(0, 0)으로 정하면 원점이 카메라 뒤로 가는 화면(실제 KBA 오른쪽 골대)에서 전체 부호가 뒤집혀
+    # 화면 투영은 같아도 깊이가 음수가 된다(3D 공 길 맞추기가 깨짐).
+    q = np.linalg.solve(H, np.array([cx, 2.0 * cy - 1.0, 1.0]))
+    if lam / q[2] < 0:
         lam = -lam
     r1, r2, t = lam * A[:, 0], lam * A[:, 1], lam * A[:, 2]
     U, _, Vt = np.linalg.svd(np.c_[r1, r2, np.cross(r1, r2)])
@@ -86,14 +90,17 @@ def proj_matrix(cam: Camera) -> np.ndarray:
     return cam.K @ np.c_[R, cam.t]
 
 
-def ballistic_fit(P: np.ndarray, obs, end, t_range, step: float = 0.01):
+def ballistic_fit(P: np.ndarray, obs, end, t_range, step: float = 0.01, max_speed: float | None = None):
     """던진 공의 3D 길: 화면 관측 (t, u, v)(P 와 같은 화면 좌표)과 시각 T 에 끝점 end(림 가운데, 코트 m)를 지나는
     X(t) = end + w (t - T) - g/2 (t - T)² ẑ. 화면 하나로는 깊이를 모르지만 중력(m/s²)과 림(3D)이 깊이·크기를 정한다.
-    T 를 t_range 에서 step 간격으로 훑고 T 마다 w(3D 속도)는 선형 최소제곱. 반환 (w, T, 화면 오차 rms px) 또는 None."""
+    T 를 t_range 에서 step 간격으로 훑고 T 마다 w(3D 속도)는 선형 최소제곱. 림에서 공 빠르기가 max_speed(m/s)를 넘는 T 는
+    버린다 (실제 KBA: 점 4~7개짜리 가짜 길이 46·67 m/s). 반환 (w, T, 화면 오차 rms px) 또는 None."""
     O = np.asarray(obs, float).reshape(-1, 3)
     end = np.asarray(end, float)
     if len(O) < 3:
         return None
+    if (P @ np.r_[end, 1.0])[2] < 0:  # 끝점(림)이 카메라 앞이 되게 (P 는 부호까지 같은 동차 행렬이 아닐 수 있음)
+        P = -P
     gz = np.array([0.0, 0.0, -G])
     best = None
     for T in np.arange(t_range[0], t_range[1] + 1e-9, step):
@@ -104,6 +111,8 @@ def ballistic_fit(P: np.ndarray, obs, end, t_range, step: float = 0.01):
         rows = np.concatenate([O[:, 1, None] * A[:, 2] - A[:, 0], O[:, 2, None] * A[:, 2] - A[:, 1]])
         rhs = -np.concatenate([O[:, 1] * b[:, 2] - b[:, 0], O[:, 2] * b[:, 2] - b[:, 1]])
         w = np.linalg.lstsq(rows, rhs, rcond=None)[0]
+        if max_speed is not None and np.linalg.norm(w) > max_speed:
+            continue
         q = np.c_[base + np.outer(d, w), np.ones(len(d))] @ P.T
         if np.any(q[:, 2] <= 0):
             continue
