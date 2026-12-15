@@ -1647,11 +1647,17 @@ def cmd_frame_fit(a):
     print(f"저장: {out_dir} (화면마다 JSON·그림, frame_fit.csv)")
 
 
-def _shot_key(r: dict) -> str:
+def _shot_key(r: dict, calib_only: bool = False) -> str:
     try:
         return f"{float(r['t_sec']):.2f}|{float(r['u']):.1f}|{float(r['v']):.1f}"
     except (KeyError, TypeError, ValueError):
-        return ""
+        pass
+    if calib_only and str(r.get("zone", "")).upper() != "FT":  # 발 없이 그 화면 코트 맞춤만 (auto-foot --calib-dir 용)
+        try:
+            return f"{float(r['t_sec']):.2f}|-|-"
+        except (KeyError, TypeError, ValueError):
+            return ""
+    return ""
 
 
 _FF_KEYS = ("ff_k1", "ff_score", "ff_support", "ff_anchor", "ff_votes", "ff_routes", "ff_agree_anchors", "ff_rival_score",
@@ -2044,8 +2050,8 @@ def cmd_judge_shots(a):
     done: dict = {}
     if Path(a.out).exists() and not a.redo:
         for r in SC.read_csv(a.out):
-            if r.get("ff_votes", "") != "" and _shot_key(r):
-                done[_shot_key(r)] = r
+            if r.get("ff_votes", "") != "" and _shot_key(r, calib_only=a.calib_only):
+                done[_shot_key(r, calib_only=a.calib_only)] = r
     ff = _FrameFitter(raw_v, a.calib, spec, Lens.load(a.lens) if a.lens else None, graphics_raw, a.k_min, a.k_max,
                       a.k_step, a.wide_px, agree_m=a.agree_m, min_score=a.min_score)
     img_dir = Path(a.img_dir) if a.img_dir else None
@@ -2058,7 +2064,7 @@ def cmd_judge_shots(a):
         _write_csv(a.out, [{k: r.get(k, "") for k in keys} for r in out + rest])
 
     for i, r in enumerate(rows):
-        key = _shot_key(r)
+        key = _shot_key(r, calib_only=a.calib_only)
         if key and key in done:
             if done[key].get("pre_motion", "") == "" and not a.no_motion:
                 done[key]["pre_motion"] = round(_pre_motion(raw_v, float(r["t_sec"]), graphics_raw), 2)
@@ -2068,7 +2074,8 @@ def cmd_judge_shots(a):
         if not key:
             out.append(r2)
             continue
-        t, u, v = float(r["t_sec"]), float(r["u"]), float(r["v"])
+        t = float(r["t_sec"])
+        u, v = (None, None) if key.endswith("|-|-") else (float(r["u"]), float(r["v"]))
         side = r.get("side") if r.get("side") in ("left", "right") else a.side
         foot = r.get("foot_point") if r.get("foot_point") in ("mid", "toe") else "mid"
         r2["pre_motion"] = "" if a.no_motion else round(_pre_motion(raw_v, t, graphics_raw), 2)
@@ -2098,9 +2105,10 @@ def cmd_judge_shots(a):
             # 슛 화면 일치율이 낮으면(흐림·가림) 기준 화면들이 한 자리로 모여도 같이 틀린 자리일 수 있다 → 일치율이 높은 옆 화면들이
             # 슛 화면에서 서로 같은 자리로 모이고 그 자리가 슛 화면 결과와 다를 때만 바꾼다
             nc = _near_consensus(ff, raw_v, raw, t, side, best, a.near_s, a.near_step, a.min_votes, a.near_gain, a.agree_m,
-                                 a.near_agree, foot=(u, v), foot_m=a.near_foot_m)
+                                 a.near_agree, foot=None if u is None else (u, v), foot_m=a.near_foot_m)
             if nc is not None:
-                near_foot, near_score = round(ff.foot_gap(nc[0], best, u, v), 2), round(nc[0]["score"], 3)
+                near_foot = 0.0 if u is None else round(ff.foot_gap(nc[0], best, u, v), 2)
+                near_score = round(nc[0]["score"], 3)
             if nc is None:
                 why = "low_score_none"  # 옆 화면이 같은 자리로 모이지 않음 → 슛 화면 결과 그대로
             elif ff.gap(nc[0], best) <= a.agree_m and near_foot <= a.near_foot_m:
@@ -2126,6 +2134,17 @@ def cmd_judge_shots(a):
                 r2.update({"points": 1, "zone": "FT", "zone_kr": "자유투"})
             out.append(r2)
             print(f"{r.get('time') or t} {r.get('team', '')}: 기준 화면과 못 맞춤 (좌표 없음)")
+            flush(rows[i + 1:])
+            continue
+        if u is None:  # 발 없음: 그 화면 코트 맞춤만 저장 (auto-foot --calib-dir 가 림 자리·코트 밖 판정에 씀)
+            r2.update({"h_source": "frame-fit" if near_s == "" else "frame-fit-near", "ff_k1": best["k"],
+                       "ff_score": round(best["score"], 3), "ff_votes": info["votes"], "ff_routes": info["routes"],
+                       "ff_near_s": near_s, "ff_near_why": why})
+            if img_dir is not None:
+                ff.save(img_dir, f"shot_{t:.2f}".replace(".", "_"), raw, t, best, info)
+            out.append(r2)
+            print(f"{r.get('time') or t} {r.get('team', '')}: 코트 맞춤만 (일치율 {best['score']:.2f}, 같은 자리 "
+                  f"{info['votes']}/{info['routes']}, {took:.0f}초)")
             flush(rows[i + 1:])
             continue
         lt = ff.lens_of(best["k"])
@@ -3408,6 +3427,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--img-dir", default=None, help="슛마다 겹친 그림(발 자리 빨간 원)과 그 화면 캘리브레이션 JSON")
     q.add_argument("--redo", action="store_true", help="--out 에 이미 있는 슛도 다시")
     q.add_argument("--no-motion", action="store_true", help="슛 앞 2초 화면 움직임(pre_motion, 자유투 단서)을 재지 않음")
+    q.add_argument("--calib-only", action="store_true",
+                   help="발(u, v)이 없는 야투 줄도 그 화면 코트만 맞춰 --img-dir 에 shot_<t>.json 저장 (auto-foot --calib-dir 용, 판정 없음)")
     q.add_argument("--out", default="out/shots_judged.csv")
 
     q = add("auto-foot", cmd_auto_foot, "슛 시각 화면에서 공을 든 사람의 발 자리를 자동으로 찍기 (YOLOX ONNX, CPU)")

@@ -709,6 +709,29 @@ def test_judge_shots_judges_each_shot_on_its_own_frame_and_resumes(tmp_path, cap
     assert [r["points"] for r in rows2] == ["3", "2", ""]
 
 
+def test_judge_shots_calib_only_saves_fit_for_shots_without_foot(tmp_path, capsys):
+    """--calib-only: 발이 없는 야투 줄(슛 시각만 — 샷클록으로 짐작한 것)도 그 화면 코트를 맞춰 shot_<t>.json 을 남긴다
+    (auto-foot --calib-dir 가 림 자리·코트 밖 판정에 씀). 판정은 비워 둔다. 자유투 줄은 건너뛴다."""
+    video, calibs, lens_b, Hb = _ff_video(tmp_path)
+    shots = tmp_path / "shots.csv"
+    with open(shots, "w", newline="", encoding="utf-8") as f:
+        wr = csv.DictWriter(f, fieldnames=["t_sec", "u", "v", "side", "zone", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.6, "u": "", "v": "", "side": "left", "zone": "", "team": "home"})
+        wr.writerow({"t_sec": 1.7, "u": "", "v": "", "side": "left", "zone": "FT", "team": "home"})
+    out = tmp_path / "judged.csv"
+    cli.main(["judge-shots", "--shots", str(shots), "--video", str(video), "--calib", calibs[0], "--calib", calibs[1],
+              "--no-graphics-mask", "--k-min", "-0.28", "--k-max", "-0.16", "--k-step", "0.06", "--out", str(out),
+              "--img-dir", str(tmp_path / "img"), "--calib-only"])
+    txt = capsys.readouterr().out
+    rows = list(csv.DictReader(open(out, encoding="utf-8")))
+    assert rows[0]["h_source"] == "frame-fit" and rows[0].get("points", "") == "", txt
+    d = json.loads((tmp_path / "img" / "shot_1_60.json").read_text(encoding="utf-8"))
+    assert np.allclose(np.array(d["H_court_to_image"]) / d["H_court_to_image"][2][2], Hb / Hb[2, 2], atol=0.05) or \
+        HG.h_distance(np.array(d["H_court_to_image"]), Hb, (720, 1280)) < 5
+    assert not (tmp_path / "img" / "shot_1_70.json").exists()
+
+
 def test_basket_side_of_anchor_view():
     """기준 화면에 보이는 골대 쪽: 한쪽 골대만 보이면 그쪽, 코트 전체가 보이면 None (judge-shots 가 공격 골대 쪽 기준 화면만 씀)."""
     def H_of(scale, shift_px):
