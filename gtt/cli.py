@@ -199,7 +199,8 @@ def cmd_clock_track(a):
     from . import clock as CK
 
     roi, ref = _clock_roi(a)
-    rows = CK.track(Video(a.video), roi, ref, step=a.step, gap=a.gap, start=a.start, end=a.end, change_frac=a.change_frac)
+    rows = CK.track(Video(a.video), roi, ref, step=a.step, gap=a.gap, start=a.start, end=a.end, change_frac=a.change_frac,
+                    ink_min=a.ink_min, ink_max=a.ink_max)
     _write_csv(a.out, rows)
     n = len(rows)
     cnt = {k: sum(1 for r in rows if r["state"] == k) for k in "RS?"}
@@ -270,7 +271,8 @@ def cmd_shot_moment(a):
             continue
         if a.ft_col and str(r.get(a.ft_col, "")).upper() == "FT":
             continue
-        f = CK.made_moment(tg, sg, tsc, ssc, te, min_lag=a.min_lag, max_lag=a.max_lag, gap=a.gap)
+        f = CK.made_moment(tg, sg, tsc, ssc, te, min_lag=a.min_lag, max_lag=a.max_lag, gap=a.gap, hold=a.hold,
+                           both_stop=a.both_stop)
         r2.update(f)
         r2["shot_t"] = "" if f["made_t"] == "" else round(f["made_t"] - a.flight_s, 2)
         how[f["made_how"]] = how.get(f["made_how"], 0) + 1
@@ -2253,6 +2255,8 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_
        곧은 선)와 그 자리 공 높이로 슈터를 고른다(DT.ray_candidates, 방법 flight3d). 화면에서 겹친 앞의 수비·뒤의 사람을
        가른다 (실제 KBA 3판 2D 되짚기: 40px 넘게 틀린 32개 중 상대 팀 21).
     3) 3D 가 안 되면 2D 길을 --back 초까지 거꾸로 따라가 손 자리에 드는 사람(DT.release_shooter, 방법 flight).
+    공이 손을 떠난 시각 짐작이 t 와 --repick-s 넘게 다르면(슛 시각을 샷클록으로 짐작해 ±1초 틀릴 때) 그 시각 화면의 사람들을
+    화면 이동으로 t 화면 좌표에 옮겨 다시 고른다(열 auto_pick_s). 슛 시각 앞은 --pre-s 초부터 본다.
     4) 공 길이 안 되면 --hold-fallback 일 때만 t 화면 한 장에서 공(거른 것)을 든 사람 (실제 KBA 2판: 8개 중 2개만 맞음).
     공 후보는 모델 검출에 더해 움직이는 주황 덩어리(DT.motion_balls, --no-motion-balls 로 끔)도 쓴다.
     team_of(유니폼 색 Lab → 팀 이름, --team-colors)가 있으면 득점 팀(team) 사람만 후보로 (실제 4판 틀린 25 중 15 가 상대 팀).
@@ -2264,26 +2268,36 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_
 
     ref = raw_v.frame_at(t)
     dets_ref = det(ref, conf=a.conf, ball_conf=a.ball_conf)
-    people = [d for d in dets_ref if d.cls == DT.PERSON]
-    if ignore is not None:
-        h, w = ignore.shape[:2]
-        people = [d for d in people if not ignore[min(h - 1, max(0, int(d.foot[1]))), min(w - 1, max(0, int(d.foot[0])))]]
     rims, crops = [], [None]
     if geo is not None:
-        people = [d for d in people if geo["on_court"](*d.foot)]
         rims = geo["rims"]
         if rims and a.crop > 0:
             crops = [_rim_crop(q, geo["mid"], ref.shape, a.crop) for _, q in rims]
-    labs = [DT.torso_lab(ref, p) for p in people]
-    n_team = ""
-    team_cls = [None if lab is None else team_of(lab) for lab in labs] if team_of is not None and team else None
-    if team_cls is not None:
-        # 기본: 상대 팀 색이 분명한 사람만 뺀다(이름 없는 묶음 — 심판·섞인 것 — 과 색을 못 잰 사람은 남김).
-        # --team-strict: 득점 팀 색인 사람만. (실제 KBA 5판 strict: 상대 팀 오류 15 → 1 이지만 진짜 슈터가 자기 팀 묶음에
-        # 든 것이 D202 19/40 뿐이라 찾음 48 → 31)
-        keep = [i for i, c in enumerate(team_cls) if (c == team if a.team_strict else c in (team, None))]
-        n_team = len(keep)
-        people, labs, team_cls = [people[i] for i in keep], [labs[i] for i in keep], [team_cls[i] for i in keep]
+
+    def prep_people(frame, dets, M=None):
+        """그 화면 사람들 → (t 화면 좌표로 옮긴 사람, 유니폼 색, 팀, 팀 거른 수). 그래픽 자리·코트 밖·상대 팀 색 빼기."""
+        ppl = [d for d in dets if d.cls == DT.PERSON]
+        if ignore is not None:
+            h, w = ignore.shape[:2]
+            ppl = [d for d in ppl if not ignore[min(h - 1, max(0, int(d.foot[1]))), min(w - 1, max(0, int(d.foot[0])))]]
+        labs_ = [DT.torso_lab(frame, p) for p in ppl]
+        if M is not None:
+            ppl = [DT.map_det(p, M) for p in ppl]
+        if geo is not None:
+            keep = [i for i, p in enumerate(ppl) if geo["on_court"](*p.foot)]
+            ppl, labs_ = [ppl[i] for i in keep], [labs_[i] for i in keep]
+        tcls, n = None, ""
+        if team_of is not None and team:
+            # 기본: 상대 팀 색이 분명한 사람만 뺀다(이름 없는 묶음 — 심판·섞인 것 — 과 색을 못 잰 사람은 남김).
+            # --team-strict: 득점 팀 색인 사람만. (실제 KBA 5판 strict: 상대 팀 오류 15 → 1 이지만 진짜 슈터가 자기 팀
+            # 묶음에 든 것이 D202 19/40 뿐이라 찾음 48 → 31)
+            tcls = [None if lab is None else team_of(lab) for lab in labs_]
+            keep = [i for i, c in enumerate(tcls) if (c == team if a.team_strict else c in (team, None))]
+            n = len(keep)
+            ppl, labs_, tcls = [ppl[i] for i in keep], [labs_[i] for i in keep], [tcls[i] for i in keep]
+        return ppl, labs_, tcls, n
+
+    people, labs, team_cls, n_team = prep_people(ref, dets_ref)
     res = {"shooter": None, "why": "", "tau": None, "cands": [], "labs": labs, "team_cls": team_cls, "people": people}
     r_ball = geo.get("ball_r") if geo is not None else None
     r_range = (max(1.5, 0.5 * r_ball), 2.0 * r_ball + 2) if r_ball else (2.0, 14.0)
@@ -2300,7 +2314,8 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_
     gref = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
     step = a.flight_step
     pts = [(0.0, *b.center) for b in balls(ref, dets_ref)]
-    for direction, last in ((-1, int(round(0.3 / step))), (1, int(round(a.flight_s / step)))):
+    Ms = {0.0: np.eye(3)}  # 화면 시각(t 기준) → 그 화면에서 t 화면으로
+    for direction, last in ((-1, int(round(a.pre_s / step))), (1, int(round(a.flight_s / step)))):
         M, gprev = np.eye(3), gref
         for k in range(1, last + 1):
             tt = t + direction * step * k
@@ -2316,57 +2331,89 @@ def _auto_shooter(det, raw_v, t: float, ignore, a, orb, matcher, geo=None, team_
                 break
             warped = cv2.warpPerspective(gprev, np.linalg.inv(F), (g.shape[1], g.shape[0]))
             M, gprev = M @ F, g
+            Ms[round(direction * step * k, 3)] = M.copy()
             for b in balls(f, prev=warped):
                 q = M @ np.array([b.center[0], b.center[1], 1.0])
                 pts.append((direction * step * k, q[0] / q[2], q[1] / q[2]))
     why = "no_flight" if not (geo is not None and not rims) else "no_rim_in_view"
     info = {"auto_ball_pts": len(pts), "auto_flight_pts": 0, "auto_people": len(people), "auto_team_people": n_team,
-            "auto_rim_s": "", "auto_3d_px": "",
-            "auto_speed_ms": "", "auto_ball_z_m": "", "auto_ray_perp_m": "", "auto_rim_dist_m": "", "auto_ray_cands": ""}
+            "auto_rim_s": "", "auto_3d_px": "", "auto_speed_ms": "", "auto_ball_z_m": "", "auto_ray_perp_m": "",
+            "auto_rim_dist_m": "", "auto_ray_cands": "", "auto_pick_s": ""}
     res["info"] = info
     fit = None
     if geo is None or rims or not a.need_rim:
         fit = DT.flight_fit(pts, tol=a.flight_tol, through=[q for _, q in rims] or None, through_tol=a.rim_tol)
-    if fit is not None:
-        cx, cy, inl = fit
-        info["auto_flight_pts"] = len(inl)
-        t_first, t_last = min(pts[i][0] for i in inl), max(pts[i][0] for i in inl)
-        if rims:
-            side, (tr, _) = min(((sd, DT.pass_time(cx, cy, q, t_first - 0.1, t_last + 0.5)) for sd, q in rims),
-                                key=lambda x: x[1][1])
-            info["auto_rim_s"] = round(tr, 2)
-            if geo.get("cam") is not None:
-                lens = geo["lens"]
-                obs = [(pts[i][0], *lens.undistort_pts([pts[i][1:]])[0]) for i in inl]
-                bf = CAM.ballistic_fit(CAM.proj_matrix(geo["cam"]), obs, geo["rims3d"][side], (t_first + 0.1, t_last + 0.8),
-                                       max_speed=a.max_speed)
-                if bf is not None:
-                    w3, T3, err3 = bf
-                    info.update({"auto_3d_px": round(err3, 1), "auto_speed_ms": round(float(np.linalg.norm(w3)), 1)})
-                    if err3 <= a.fit3d_px:
-                        feet = [geo["court_of"](*p.foot) for p in people]
-                        cands = DT.ray_candidates(people, feet, geo["rims3d"][side], w3, T3, t_first - 1.0)
-                        for c in cands:
-                            c["lab"] = res["labs"][c["i"]]
-                        res["cands"] = cands
-                        if cands:
-                            b = cands[0]
-                            info.update({"auto_ball_z_m": round(b["z"], 2), "auto_ray_perp_m": round(b["perp"], 2),
-                                         "auto_rim_dist_m": round(b["dist"], 2), "auto_ray_cands": len(cands)})
-                            res.update({"shooter": b["det"], "why": "flight3d", "tau": round(b["t"], 2)})
-                            return res
-        shooter, tau = DT.release_shooter(people, cx, cy, t_first, back=a.back)
-        if shooter is not None:
-            res.update({"shooter": shooter, "why": "flight", "tau": round(tau, 2)})
-            return res
-        why = "flight_no_person"
-    if a.hold_fallback:
-        shooter, _, why0 = DT.pick_shooter(people + DT.ball_candidates(dets_ref, ref, ignore))
-        if shooter is not None:
-            res.update({"shooter": shooter, "why": "ball_in_box", "tau": 0.0})
-            return res
-        why = f"{why}/{why0}"
-    res["why"] = why
+    if fit is None:
+        if a.hold_fallback:
+            shooter, _, why0 = DT.pick_shooter(people + DT.ball_candidates(dets_ref, ref, ignore))
+            if shooter is not None:
+                res.update({"shooter": shooter, "why": "ball_in_box", "tau": 0.0})
+                return res
+            why = f"{why}/{why0}"
+        res["why"] = why
+        return res
+    cx, cy, inl = fit
+    info["auto_flight_pts"] = len(inl)
+    t_first, t_last = min(pts[i][0] for i in inl), max(pts[i][0] for i in inl)
+    ball3d = None
+    if rims:
+        side, (tr, _) = min(((sd, DT.pass_time(cx, cy, q, t_first - 0.1, t_last + 0.5)) for sd, q in rims),
+                            key=lambda x: x[1][1])
+        info["auto_rim_s"] = round(tr, 2)
+        if geo.get("cam") is not None:
+            lens = geo["lens"]
+            obs = [(pts[i][0], *lens.undistort_pts([pts[i][1:]])[0]) for i in inl]
+            bf = CAM.ballistic_fit(CAM.proj_matrix(geo["cam"]), obs, geo["rims3d"][side], (t_first + 0.1, t_last + 0.8),
+                                   max_speed=a.max_speed)
+            if bf is not None:
+                w3, T3, err3 = bf
+                info.update({"auto_3d_px": round(err3, 1), "auto_speed_ms": round(float(np.linalg.norm(w3)), 1)})
+                if err3 <= a.fit3d_px:
+                    ball3d = (geo["rims3d"][side], w3, T3)
+
+    def select(ppl, labs_):
+        """사람들 중 슈터 → (슈터, 방법, 손 떠난 시각, 3D 후보, 진단) 또는 None."""
+        if ball3d is not None:
+            feet = [geo["court_of"](*p.foot) for p in ppl]
+            cands = DT.ray_candidates(ppl, feet, ball3d[0], ball3d[1], ball3d[2], t_first - 1.0)
+            for c in cands:
+                c["lab"] = labs_[c["i"]]
+            if cands:
+                b = cands[0]
+                return b["det"], "flight3d", round(b["t"], 2), cands, {
+                    "auto_ball_z_m": round(b["z"], 2), "auto_ray_perp_m": round(b["perp"], 2),
+                    "auto_rim_dist_m": round(b["dist"], 2), "auto_ray_cands": len(cands)}
+        sh, tau_ = DT.release_shooter(ppl, cx, cy, t_first, back=a.back)
+        if sh is not None:
+            return sh, "flight", round(tau_, 2), [], {}
+        return None
+
+    sel = select(people, labs)
+    if sel is not None:
+        want = sel[2]
+    elif ball3d is not None:  # 아무도 못 골랐으면 3D 공 길이 손 높이(2.3m)였던 때 (오르는 쪽)
+        g2, wz = 0.5 * CAM.G, float(ball3d[1][2])
+        dz = ball3d[0][2] - 2.3
+        want = ball3d[2] + (wz - np.sqrt(max(0.0, wz * wz + 4 * g2 * dz))) / (2 * g2) if dz > 0 else t_first - 0.15
+    else:
+        want = t_first - 0.15
+    if a.repick_s > 0 and abs(want) > a.repick_s:
+        key = min(Ms, key=lambda k: abs(k - want))
+        if key != 0.0:
+            f = raw_v.frame_at(t + key)
+            p2, l2, c2, n2 = prep_people(f, det(f, conf=a.conf, ball_conf=a.ball_conf), Ms[key])
+            sel2 = select(p2, l2)
+            if sel2 is not None:
+                sel = sel2
+                people, labs, team_cls = p2, l2, c2
+                info.update({"auto_pick_s": key, "auto_people": len(p2), "auto_team_people": n2})
+                res.update({"labs": l2, "team_cls": c2, "people": p2})
+    if sel is None:
+        res["why"] = "flight_no_person"
+        return res
+    shooter, how, tau, cands, extra = sel
+    info.update(extra)
+    res.update({"shooter": shooter, "why": how, "tau": tau, "cands": cands})
     return res
 
 
@@ -3175,6 +3222,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--step", type=float, default=0.5)
     q.add_argument("--gap", type=float, default=1.0, help="몇 초 앞 화면과 비교할지 (시계가 가면 1초에 숫자가 반드시 바뀜)")
     q.add_argument("--change-frac", type=float, default=0.01, help="바뀐 화소가 시계 칸의 이 비율 이상이면 감 (합성: 멈춤 0, 감 0.022~)")
+    q.add_argument("--ink-min", type=float, default=0.03,
+                   help="칸이 보이는 화면으로 칠 밝은 화소(160 이상) 비율 하한. 어두운 바탕에 흰 숫자(경기 시계) 0.03~0.6, "
+                        "밝은 금색 바탕(KBA 샷클록 [1010,618,52,36])은 0.7~0.95")
+    q.add_argument("--ink-max", type=float, default=0.6)
     q.add_argument("--start", type=float, default=0.0)
     q.add_argument("--end", type=float, default=None)
     q.add_argument("--out", default="out/clock.csv")
@@ -3186,10 +3237,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--time-col", default="t_sec", help="점수판이 바뀐 시각 열")
     q.add_argument("--ft-col", default=None, help="이 열이 FT 인 줄은 건너뜀 (예: ft_guess 또는 zone)")
     q.add_argument("--label-col", default=None, help="사람이 찍은 슛 시각 열 (있으면 차이)")
-    q.add_argument("--min-lag", type=float, default=2.0, help="점수판은 들어간 뒤 최소 몇 초 늦게 바뀌나 (KBA 2.9)")
+    q.add_argument("--min-lag", type=float, default=2.0, help="점수판은 샷클록 멈춘 뒤 최소 몇 초 늦게 바뀌나 (KBA D201 로 정함, 2.9 면 나빠짐)")
     q.add_argument("--max-lag", type=float, default=25.0, help="최대 (KBA 24.6)")
     q.add_argument("--gap", type=float, default=1.0, help="clock-track --gap 과 같게")
-    q.add_argument("--flight-s", type=float, default=1.0, help="슛 시각 = 들어간 순간 - 이 초 (KBA 공이 림까지 중앙값 1.0~1.1)")
+    q.add_argument("--flight-s", type=float, default=2.0,
+                   help="슛 시각 = 샷클록이 멈춘 순간 - 이 초 (KBA D201 로 정함: 공이 림까지 ~1초 + 샷클록 되돌리는 조작 ~1초)")
+    q.add_argument("--hold", type=float, default=1.0, help="샷클록 멈춤이 이 초 넘게 이어진 것만 (0.5초 가짜 멈춤 빼기)")
+    q.add_argument("--both-stop", action="store_true", help="경기 시계가 간 것이 없으면 둘 다 멈춘 것도 (4쿼터 마지막 2분, 파울과 헷갈림)")
     q.add_argument("--out", default="out/shot_moment.csv")
 
     q = add("ft-guess", cmd_ft_guess, "득점마다 경기 시계로 자유투/야투 가르기 (점수 차 안 봄)")
@@ -3384,6 +3438,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--no-motion-balls", action="store_true", help="움직이는 주황 덩어리(모델 없이)를 공 후보로 더하지 않음")
     q.add_argument("--max-speed", type=float, default=13.0,
                    help="--calib-dir: 3D 공 길의 림에서 빠르기 상한 m/s (실제 슛 3~9, KBA 가짜 길 46·67)")
+    q.add_argument("--pre-s", type=float, default=0.3, help="슛 시각 몇 초 앞부터 공을 볼지 (샷클록으로 짐작한 슛 시각이면 1.5)")
+    q.add_argument("--repick-s", type=float, default=0.3,
+                   help="공이 손을 떠난 시각 짐작이 슛 시각과 이 초 넘게 다르면 그 화면 사람들로 다시 고름 (0 이면 안 함)")
     q.add_argument("--back", type=float, default=0.6, help="2D 공 길을 처음 잡힌 때부터 거꾸로 몇 초까지 따라갈지")
     q.add_argument("--team-color", action="store_true",
                    help="--calib-dir: 유니폼 가슴 색을 두 묶음으로 나눠 팀(team 열)마다 3D 로 고른 슈터 다수결로 팀 색을 정하고, 득점 팀 후보만")

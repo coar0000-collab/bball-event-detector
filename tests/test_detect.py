@@ -343,3 +343,84 @@ def test_motion_balls_finds_moving_orange_blob_only():
     assert len(got) == 1 and np.allclose(got[0].center, (90, 50), atol=1.0), [g.center for g in got]
     got = DT.motion_balls(cur, cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY), rect=(150, 0, 150, 200), r_range=(2.0, 10.0))
     assert got == []  # 자르기 밖
+
+
+def test_auto_foot_repicks_people_at_release_when_shot_time_is_late(tmp_path, capsys, monkeypatch):
+    """슛 시각을 샷클록으로 짐작하면 ±1초 틀린다. 슛 시각(1.8초)이 실제로 공이 떠난 때(1.0초)보다 0.8초 늦어 그 화면에선
+    슈터가 이미 움직였으면, 공 길로 짐작한 손 떠난 시각 화면의 사람들로 다시 고른다(auto_pick_s)."""
+    import json
+
+    from gtt.court import FIBA
+    from test_camera import _cam
+
+    W, Hh = 640, 360
+    K, R, tvec, H = _cam(f=700.0, pos=(14.0, -9.0, 7.5), look=(5.0, 7.5, 0.0), w=W, h=Hh)
+
+    def proj(x, y, z):
+        q = K @ (R @ np.array([x, y, z]) + tvec)
+        return q[:2] / q[2]
+
+    def ball3d(s):
+        T = 0.9
+        x = 6.0 + (FIBA.rim_from_baseline - 6.0) * s / T
+        vz = (3.05 - 2.4 + 4.9 * T * T) / T
+        return proj(x, 7.5, 2.4 + vz * s - 4.9 * s * s)
+
+    def person(x, y):
+        fu, fv = proj(x, y, 0.0)
+        hu, hv = proj(x, y, 1.95)
+        hgt = fv - hv
+        return DT.Det(DT.PERSON, 0.9, (fu - 0.18 * hgt, hv, fu + 0.18 * hgt, fv))
+
+    A_then, A_now, B = person(6.0, 7.5), person(9.0, 9.5), person(3.0, 4.0)  # 슈터는 슛 뒤 3m 넘게 옮김
+    rng = np.random.default_rng(0)
+    bg = cv2.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8), (W, Hh), interpolation=cv2.INTER_NEAREST)
+    bg = cv2.cvtColor(bg, cv2.COLOR_GRAY2BGR)
+    video = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (W, Hh))
+    for i in range(40):
+        f = bg.copy()
+        f[:16, :16] = 255 if i >= 14 else 0  # 1.4초부터 슈터가 옮긴 화면 (가짜 검출기가 읽는 표시)
+        s = round(i / 10 - 1.0, 3)
+        if 0.1 <= s <= 0.9:
+            cv2.circle(f, tuple(int(round(v)) for v in ball3d(s)), 5, (0, 128, 255), -1)
+        w.write(f)
+    w.release()
+
+    class Det3:
+        def __init__(self, path, size=640):
+            pass
+
+        def __call__(self, img, conf=0.3, ball_conf=0.1):
+            m = cv2.inRange(cv2.cvtColor(img, cv2.COLOR_BGR2HSV), (5, 120, 120), (25, 255, 255))
+            m[:20, :20] = 0
+            n, _, st, _ = cv2.connectedComponentsWithStats(m)
+            out = [DT.Det(DT.BALL, 0.2, (float(x), float(y), float(x + bw), float(y + bh)))
+                   for x, y, bw, bh, area in st[1:] if area >= 15]
+            if img.shape[:2] != (Hh, W):
+                return out
+            moved = float(img[2:14, 2:14].mean()) > 128
+            return out + [A_now if moved else A_then, B]
+
+    monkeypatch.setattr(DT, "Detector", Det3)
+    cal = tmp_path / "cal"
+    cal.mkdir()
+    (cal / "shot_1_80.json").write_text(json.dumps({"H_court_to_image": H.tolist(),
+                                                    "lens": {"k1": 0.0, "width": W, "height": Hh, "pad": 0}}))
+    shots = tmp_path / "shots.csv"
+    with open(shots, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.DictWriter(fh, fieldnames=["t_sec", "u", "v", "team"])
+        wr.writeheader()
+        wr.writerow({"t_sec": 1.8, "u": round(A_then.foot[0], 1), "v": round(A_then.foot[1], 1), "team": "home"})
+    out = tmp_path / "auto.csv"
+    args = ["auto-foot", "--shots", str(shots), "--video", str(video), "--model", "x.onnx", "--no-graphics-mask",
+            "--calib-dir", str(cal), "--crop", "320", "--pre-s", "1.5", "--out", str(out)]
+    cli.main(args)
+    txt = capsys.readouterr().out
+    row = next(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert row["auto_why"] == "flight3d" and abs(float(row["auto_pick_s"]) + 0.8) <= 0.15, (row, txt)
+    assert np.hypot(float(row["u"]) - A_then.foot[0], float(row["v"]) - A_then.foot[1]) < 1.0
+    cli.main(args[:-2] + ["--repick-s", "0", "--out", str(out)])  # 다시 고르지 않으면 못 찾거나 다른 자리
+    capsys.readouterr()
+    row = next(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert row["u"] == "" or np.hypot(float(row["u"]) - A_then.foot[0], float(row["v"]) - A_then.foot[1]) > 20

@@ -108,25 +108,34 @@ def ft_features(ts: np.ndarray, st: np.ndarray, t_event: float, min_lag: float =
 
 
 def made_moment(ts_g: np.ndarray, st_g: np.ndarray, ts_s: np.ndarray, st_s: np.ndarray, t_event: float,
-                min_lag: float = 2.0, max_lag: float = 25.0, gap: float = 1.0) -> dict:
+                min_lag: float = 2.0, max_lag: float = 25.0, gap: float = 1.0, hold: float = 1.0,
+                both_stop: bool = False) -> dict:
     """야투 득점(점수판이 바뀐 시각 t_event) 의 들어간 순간 짐작: 샷클록 칸이 가다가(R) 멈춘(S) 때.
     공이 들어가면 샷클록을 24 로 되돌리고 스로인을 코트 안 선수가 만질 때까지 세워 둔다. 경기 시계는 (4쿼터 마지막 2분 말고는)
     계속 가므로 '경기 시계 R, 샷클록 R→S' 가 들어간 순간의 표시다(파울·바이얼레이션은 경기 시계도 멈춤). 점수판은 실제 득점보다
     2.9~24.6초 늦게 바뀐다(실제 KBA D201·D202, 림 통과 기준) — 그래서 t_event-max_lag ~ t_event-min_lag 에서 가장 늦은 것.
     상태는 gap 초 앞 화면과 비교한 것이라 처음 S 가 보인 때보다 gap 초쯤 앞이 멈춘 순간이다.
+    멈춤이 hold 초 넘게 이어진 것만 (되돌린 뒤 스로인까지 3~5초 섬; 0.5초짜리 가짜 멈춤 빼기 — 실제 KBA D201 181.0 등).
+    both_stop: 경기 시계도 멈춘 것을 경기 시계가 간 것이 없을 때만 대신 쓸지 (4쿼터 마지막 2분; 파울과 헷갈려 기본 끔).
     반환 {made_t, made_how(game_run / both_stop / none), made_lag(t_event-made_t)}."""
     lo, hi = t_event - max_lag, t_event - min_lag
     m = (ts_s >= lo - gap) & (ts_s <= hi + gap)
     t, s = ts_s[m], st_s[m]
+    step = float(np.median(np.diff(ts_s))) if len(ts_s) > 1 else 0.5
     found = []
     for i in range(1, len(t)):
         if s[i] == "S" and s[i - 1] == "R":
             tm = float(t[i] - gap)
+            j = i
+            while j + 1 < len(t) and s[j + 1] == "S":
+                j += 1
+            if t[j] - t[i] + step + 1e-9 < hold:  # 멈춤이 짧다 — 가짜 멈춤 (칸 하나 = step 초)
+                continue
             if lo <= tm <= hi:
                 g = state_at(ts_g, st_g, float(t[i]))
                 found.append((tm, "game_run" if g == "R" else "both_stop"))
     run = [f for f in found if f[1] == "game_run"]
-    pick = run[-1] if run else (found[-1] if found else None)
+    pick = run[-1] if run else (found[-1] if found and both_stop else None)
     if pick is None:
         return {"made_t": "", "made_how": "none", "made_lag": ""}
     return {"made_t": round(pick[0], 2), "made_how": pick[1], "made_lag": round(t_event - pick[0], 2)}

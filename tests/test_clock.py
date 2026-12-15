@@ -78,9 +78,17 @@ def test_made_moment_from_shot_clock_stop_while_game_clock_runs():
     game[(ts >= 41.0) & (ts < 45.0)] = "S"
     f = CK.made_moment(ts, game, ts, shot, t_event=25.0)
     assert f["made_how"] == "game_run" and f["made_t"] == 20.0 and f["made_lag"] == 5.0
-    # 둘 다 멈춘 것뿐이면 그것 (4쿼터 마지막 2분)
-    f = CK.made_moment(ts, game, ts, shot, t_event=46.0, max_lag=8.0)
+    # 둘 다 멈춘 것뿐이면 both_stop 을 켰을 때만 (4쿼터 마지막 2분; 기본은 파울과 헷갈려 비움)
+    f = CK.made_moment(ts, game, ts, shot, t_event=46.0, max_lag=8.0, both_stop=True)
     assert f["made_how"] == "both_stop" and f["made_t"] == 40.0
+    assert CK.made_moment(ts, game, ts, shot, t_event=46.0, max_lag=8.0)["made_how"] == "none"
+    # 0.5초짜리 가짜 멈춤은 빼고 그 앞의 진짜 멈춤
+    shot2 = shot.copy()
+    shot2[ts == 23.0] = "S"
+    shot2[ts == 24.0] = "R"
+    shot2[ts == 25.0] = "S"  # 25.0 한 칸만 S
+    f = CK.made_moment(ts, game, ts, shot2, t_event=28.0)
+    assert f["made_t"] == 20.0, f
     # 창 안에 없으면 비움
     assert CK.made_moment(ts, game, ts, shot, t_event=10.0)["made_how"] == "none"
 
@@ -102,7 +110,7 @@ def test_shot_moment_cli(tmp_path, capsys):
     with open(tmp_path / "ev.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["t_event", "ft_guess", "t_sec"])
         w.writeheader()
-        w.writerow({"t_event": 25.0, "ft_guess": "FG", "t_sec": 18.8})
+        w.writerow({"t_event": 25.0, "ft_guess": "FG", "t_sec": 17.8})
         w.writerow({"t_event": 50.0, "ft_guess": "FT", "t_sec": ""})
     out = tmp_path / "o.csv"
     cli.main(["shot-moment", "--game-clock", str(tmp_path / "g.csv"), "--shot-clock", str(tmp_path / "s.csv"),
@@ -110,6 +118,20 @@ def test_shot_moment_cli(tmp_path, capsys):
               "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
-    assert float(rows[0]["made_t"]) == 20.0 and float(rows[0]["shot_t"]) == 19.0 and float(rows[0]["shot_t_err"]) == 0.2, txt
+    assert float(rows[0]["made_t"]) == 20.0 and float(rows[0]["shot_t"]) == 18.0 and float(rows[0]["shot_t_err"]) == 0.2, txt
     assert rows[1].get("made_t", "") == ""
     assert "0.5초 안 1/1" in txt
+
+
+def test_states_bright_background_clock(tmp_path):
+    """밝은 금색 바탕 칸(KBA 샷클록)은 밝은 화소가 80% 넘어 기본 조건으로는 늘 '안 보임' — ink 범위를 넓히면 감·멈춤을 잰다."""
+    crops, ts = [], []
+    for i in range(20):
+        c = np.full((36, 52), 200, np.uint8)  # 금색 바탕 (회색으로 200)
+        v = 24 - i // 2 if i < 10 else 19  # 0~9: 1초에 1씩 줄어듦, 10~: 멈춤
+        cv2.putText(c, str(v), (6, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 20, 2)
+        crops.append(c)
+        ts.append(i * 0.5)
+    assert all(r["state"] == "?" for r in CK.states(ts, crops))
+    st = [r["state"] for r in CK.states(ts, crops, ink_min=0.5, ink_max=0.97)]
+    assert st[4] == "R" and st[15] == "S", st

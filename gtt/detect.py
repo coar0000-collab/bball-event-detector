@@ -321,3 +321,11 @@ def motion_balls(frame: np.ndarray, prev_gray: np.ndarray, rect=None, r_range=(2
             continue
         out.append(Det(BALL, 0.05, (float(x + x0), float(y + y0), float(x + x0 + bw), float(y + y0 + bh))))
     return out
+
+
+def map_det(d: Det, M: np.ndarray) -> Det:
+    """박스를 화면 변환 M(3x3)으로 옮긴 Det (네 모서리를 옮긴 뒤 감싸는 박스)."""
+    x0, y0, x1, y1 = d.box
+    c = np.array([[x0, y0, 1.0], [x1, y0, 1.0], [x0, y1, 1.0], [x1, y1, 1.0]]) @ np.asarray(M, float).T
+    c = c[:, :2] / c[:, 2:3]
+    return Det(d.cls, d.score, (float(c[:, 0].min()), float(c[:, 1].min()), float(c[:, 0].max()), float(c[:, 1].max())))
