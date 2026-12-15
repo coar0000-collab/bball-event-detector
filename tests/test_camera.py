@@ -35,3 +35,38 @@ def test_camera_from_floor_homography_projects_rim():
         p = cam.project([[5.0, 3.0, 0.0]])[0]
         q = H @ np.array([5.0, 3.0, 1.0])
         assert np.hypot(*(p - q[:2] / q[2])) < 0.5
+
+
+def test_ballistic_fit_recovers_3d_shot_and_shooter():
+    """화면 하나의 공 자리(잡음 1px)와 림(3D)·중력으로 3D 공 길을 되찾고, 바닥 자취(림 → 슈터 곧은 선)와 공 높이로
+    슈터(앞의 수비·뒤의 사람 아님)를 고른다."""
+    from gtt import detect as DT
+
+    K, R, t, H = _cam(1400.0, (14.0, -9.0, 7.5), (6.0, 7.5, 0.0))
+    cam = CAM.from_homography(H, (720, 1280))
+    P = CAM.proj_matrix(cam)
+    rim = np.array([FIBA.rim_from_baseline, 7.5, 3.05])
+    rng = np.random.default_rng(0)
+    for start in [(8.0, 5.0), (2.0, 1.2), (4.5, 12.0)]:  # 윙 3점, 코너, 먼 쪽
+        p0 = np.array([start[0], start[1], 2.4])
+        T = 1.0
+        vz = (3.05 - 2.4 + 0.5 * 9.81 * T * T) / T
+        v0 = np.array([(rim[0] - p0[0]) / T, (rim[1] - p0[1]) / T, vz])
+        ts = np.arange(0.15, 0.95, 0.1)
+        X = p0 + np.outer(ts, v0) + np.outer(0.5 * ts * ts, [0, 0, -9.81])
+        uv = cam.project(X) + rng.uniform(-1, 1, (len(ts), 2))
+        obs = np.c_[ts, uv]
+        w, Tf, err = CAM.ballistic_fit(P, obs, rim, (0.6, 1.6))
+        assert err < 2.0 and abs(Tf - 1.0) < 0.05, (start, Tf, err)
+        w_true = v0 + np.array([0, 0, -9.81 * T])
+        assert np.linalg.norm(w - w_true) / np.linalg.norm(w_true) < 0.12, (start, w, w_true)
+        d = rim[:2] - p0[:2]
+        u = d / np.linalg.norm(d)
+        shooter = DT.Det(DT.PERSON, 0.9, (0, 0, 10, 10))
+        defender = DT.Det(DT.PERSON, 0.9, (0, 0, 10, 10))
+        behind = DT.Det(DT.PERSON, 0.9, (0, 0, 10, 10))
+        far = DT.Det(DT.PERSON, 0.9, (0, 0, 10, 10))
+        feet = [tuple(p0[:2] - 0.3 * u), tuple(p0[:2] + 1.0 * u), tuple(p0[:2] - 1.8 * u), (14.0, 3.0)]
+        p, tp, info = DT.release_shooter_3d([shooter, defender, behind, far], feet, rim, w, Tf, t_lo=-1.0)
+        assert p is shooter, (start, info)
+        assert abs(tp - 0.0) < 0.15 and 2.0 <= info["auto_ball_z_m"] <= 2.6, (start, tp, info)

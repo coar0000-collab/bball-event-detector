@@ -74,3 +74,40 @@ def rim_point(cam: Camera, spec, side: str) -> np.ndarray:
     """림 가운데 (높이 3.05m) 의 화면 자리."""
     rx = spec.rim_from_baseline if side == "left" else spec.length - spec.rim_from_baseline
     return cam.project([[rx, spec.width / 2.0, RIM_HEIGHT]])[0]
+
+
+G = 9.81
+
+
+def proj_matrix(cam: Camera) -> np.ndarray:
+    """코트 (x, y, 높이 m, 1) → 화면 동차 좌표 3x4."""
+    R = cam.R.copy()
+    R[:, 2] *= cam.up
+    return cam.K @ np.c_[R, cam.t]
+
+
+def ballistic_fit(P: np.ndarray, obs, end, t_range, step: float = 0.01):
+    """던진 공의 3D 길: 화면 관측 (t, u, v)(P 와 같은 화면 좌표)과 시각 T 에 끝점 end(림 가운데, 코트 m)를 지나는
+    X(t) = end + w (t - T) - g/2 (t - T)² ẑ. 화면 하나로는 깊이를 모르지만 중력(m/s²)과 림(3D)이 깊이·크기를 정한다.
+    T 를 t_range 에서 step 간격으로 훑고 T 마다 w(3D 속도)는 선형 최소제곱. 반환 (w, T, 화면 오차 rms px) 또는 None."""
+    O = np.asarray(obs, float).reshape(-1, 3)
+    end = np.asarray(end, float)
+    if len(O) < 3:
+        return None
+    gz = np.array([0.0, 0.0, -G])
+    best = None
+    for T in np.arange(t_range[0], t_range[1] + 1e-9, step):
+        d = O[:, 0] - T
+        base = end + np.outer(0.5 * d * d, gz)
+        b = np.c_[base, np.ones(len(d))] @ P.T
+        A = d[:, None, None] * P[None, :, :3]
+        rows = np.concatenate([O[:, 1, None] * A[:, 2] - A[:, 0], O[:, 2, None] * A[:, 2] - A[:, 1]])
+        rhs = -np.concatenate([O[:, 1] * b[:, 2] - b[:, 0], O[:, 2] * b[:, 2] - b[:, 1]])
+        w = np.linalg.lstsq(rows, rhs, rcond=None)[0]
+        q = np.c_[base + np.outer(d, w), np.ones(len(d))] @ P.T
+        if np.any(q[:, 2] <= 0):
+            continue
+        err = float(np.sqrt(np.mean(np.sum((q[:, :2] / q[:, 2:3] - O[:, 1:]) ** 2, 1))))
+        if best is None or err < best[2]:
+            best = (w, float(T), err)
+    return best

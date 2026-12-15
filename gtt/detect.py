@@ -232,3 +232,63 @@ def release_shooter(people: list[Det], cx, cy, t_first: float, back: float = 0.8
             break
         tau -= step
     return (best, best_tau) if best is not None else (None, None)
+
+
+def ray_candidates(people: list[Det], feet_xy, end, w, T: float, t_lo: float, perp: float = 1.0, z_range=(1.3, 3.6),
+                   z_target: float = 2.2) -> list[dict]:
+    """3D 공 길(camera.ballistic_fit: 시각 T 에 림 end 를 속도 w 로 지남)의 바닥 자취는 림에서 슈터 쪽으로 곧은 선이다.
+    발(코트 m, feet_xy)이 그 선에서 perp m 안이고, 그 자리 위 공 높이가 z_range 안이며, 림보다 먼저(t_lo 이후) 지나는
+    사람마다 점수 = (선에서 거리/0.5m)² + ((공 높이 − z_target)/0.4m)² (작을수록 슈터). 공은 발보다 조금 앞·위에서 떠나므로
+    발 위 공 높이는 2.2m 쯤. 화면에서는 겹쳐 보이는 앞의 수비(공이 그 위로 3m 넘게 지나감)·뒤의 사람(공이 너무 낮음)을
+    높이로 가른다 (합성: 수비가 0.9m 앞에 있어도 관측이 공 길 앞부분부터 있으면 40개 중 36개)."""
+    end = np.asarray(end, float)
+    vxy = np.asarray(w[:2], float)
+    s2 = float(vxy @ vxy)
+    if s2 < 1e-6:
+        return []
+    out = []
+    for i, (p, f) in enumerate(zip(people, feet_xy)):
+        if f is None:
+            continue
+        r = np.asarray(f, float) - end[:2]
+        dt = float(r @ vxy) / s2
+        dperp = abs(r[0] * vxy[1] - r[1] * vxy[0]) / np.sqrt(s2)
+        z = end[2] + w[2] * dt - 0.5 * 9.81 * dt * dt
+        if dt <= 0 and T + dt >= t_lo and dperp <= perp and z_range[0] <= z <= z_range[1]:
+            out.append({"i": i, "det": p, "t": T + dt, "z": z, "perp": dperp, "dist": float(np.hypot(*r)),
+                        "score": (dperp / 0.5) ** 2 + ((z - z_target) / 0.4) ** 2})
+    return sorted(out, key=lambda c: c["score"])
+
+
+def release_shooter_3d(people: list[Det], feet_xy, end, w, T: float, t_lo: float, **kw) -> tuple[Det | None, float | None, dict]:
+    """ray_candidates 중 점수가 가장 좋은 사람 = 슈터. (슈터, 그 자리를 지난 시각, 진단) 또는 (None, None, {})."""
+    c = ray_candidates(people, feet_xy, end, w, T, t_lo, **kw)
+    if not c:
+        return None, None, {}
+    b = c[0]
+    return b["det"], b["t"], {"auto_ball_z_m": round(b["z"], 2), "auto_ray_perp_m": round(b["perp"], 2),
+                              "auto_rim_dist_m": round(b["dist"], 2), "auto_ray_cands": len(c)}
+
+
+def torso_lab(frame: np.ndarray, d: Det) -> tuple[float, float, float] | None:
+    """사람 박스 가슴 자리(가로 30~70%, 세로 20~45%)의 Lab 중앙값 — 유니폼 색으로 팀 가르기."""
+    x0, y0, x1, y1 = d.box
+    w, h = x1 - x0, y1 - y0
+    H, W = frame.shape[:2]
+    a0, a1 = int(max(0, x0 + 0.3 * w)), int(min(W, x0 + 0.7 * w))
+    b0, b1 = int(max(0, y0 + 0.2 * h)), int(min(H, y0 + 0.45 * h))
+    if a1 - a0 < 2 or b1 - b0 < 2:
+        return None
+    lab = cv2.cvtColor(frame[b0:b1, a0:a1], cv2.COLOR_BGR2LAB).reshape(-1, 3)
+    return tuple(float(v) for v in np.median(lab, axis=0))
+
+
+def team_clusters(feats, k: int = 2, seed: int = 0):
+    """유니폼 색(Lab) 들을 k 묶음으로 (k-means). 반환 (묶음 번호 배열, 가운데들)."""
+    X = np.asarray(feats, np.float32).reshape(-1, 3)
+    if len(X) < k:
+        return np.zeros(len(X), int), X
+    cv2.setRNGSeed(seed)
+    _, lab, cen = cv2.kmeans(X, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.1), 5,
+                             cv2.KMEANS_PP_CENTERS)
+    return lab.reshape(-1), cen

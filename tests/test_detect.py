@@ -212,7 +212,7 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
         hgt = fv - hv
         return DT.Det(DT.PERSON, 0.9, (fu - 0.18 * hgt, hv, fu + 0.18 * hgt, fv))
 
-    A2, B2 = person(6.0, 7.5), person(3.0, 4.0)
+    A2, B2, D2 = person(6.0, 7.5), person(3.0, 4.0), person(5.1, 7.7)  # D2: 슈터 0.9m 앞에서 손 뻗은 수비 (화면에서 겹침)
     C2 = DT.Det(DT.PERSON, 0.9, (40.0, 250.0, 80.0, 350.0))  # 코트 밖 (카메라 앞 사이드라인 바깥)
     assert not (-1 <= HG_court(H, *C2.foot)[1] <= 16), HG_court(H, *C2.foot)
     assert all(0 <= v < lim for v, lim in zip(rim, (W, Hh)))
@@ -241,7 +241,7 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
             n, _, st, _ = cv2.connectedComponentsWithStats(m)
             out = [DT.Det(DT.BALL, 0.2, (float(x), float(y), float(x + bw), float(y + bh)))
                    for x, y, bw, bh, area in st[1:] if area >= 15]
-            return out + ([A2, B2, C2] if img.shape[:2] == (Hh, W) else [])
+            return out + ([D2, A2, B2, C2] if img.shape[:2] == (Hh, W) else [])
 
     monkeypatch.setattr(DT, "Detector", Det2)
     cal = tmp_path / "cal"
@@ -260,9 +260,11 @@ def test_auto_foot_with_court_fit_crops_around_rim(tmp_path, capsys, monkeypatch
               "--calib-dir", str(cal), "--crop", "320", "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
-    assert rows[0]["auto_why"] == "flight", txt
-    assert np.hypot(float(rows[0]["u"]) - fu, float(rows[0]["v"]) - fv) < 0.2
-    assert rows[0]["auto_people"] == "2"  # 코트 밖 C2 뺌
+    assert rows[0]["auto_why"] == "flight3d", txt  # 림·중력으로 3D 공 길 → 바닥 자취와 공 높이로 슈터
+    assert np.hypot(float(rows[0]["u"]) - fu, float(rows[0]["v"]) - fv) < 0.2, (rows[0], D2.foot)
+    assert rows[0]["auto_people"] == "3"  # 코트 밖 C2 뺌
+    assert float(rows[0]["auto_3d_px"]) < 3 and 1.6 <= float(rows[0]["auto_ball_z_m"]) <= 2.8
+    assert abs(float(rows[0]["auto_rim_dist_m"]) - (6.0 - FIBA.rim_from_baseline)) < 0.1
     assert abs(float(rows[0]["auto_rim_s"]) - 0.9) <= 0.06 and abs(float(rows[0]["auto_release_s"])) <= 0.1, rows[0]
     assert (320, 320) in shapes  # 림 주변을 원본 해상도로 잘라 검출
     assert rows[1]["auto_why"] == "no_calib" and rows[1]["u"] == ""
@@ -272,3 +274,26 @@ def HG_court(H, u, v):
     from gtt import homography as HG
 
     return HG.image_to_court(H, u, v)
+
+
+def test_team_colour_repicks_scoring_team_candidate():
+    """유니폼 가슴 색 두 묶음, 팀마다 3D 로 고른 슈터의 묶음 다수결로 팀 색을 정하고, 득점 팀 후보 중 가장 좋은 사람으로 바꾼다."""
+    white, navy = (230.0, 128.0, 128.0), (40.0, 135.0, 110.0)
+    mk = lambda: DT.Det(DT.PERSON, 0.9, (0, 0, 10, 10))
+    entries = []
+    for k in range(8):
+        team = "home" if k % 2 == 0 else "away"
+        mine, other = (white, navy) if team == "home" else (navy, white)
+        p_me, p_ot = mk(), mk()
+        # 처음 고른 사람(점수 1등)이 상대 팀인 슛이 하나씩
+        wrong = k in (0, 1)
+        c_me = {"det": p_me, "t": -0.1, "z": 2.2, "perp": 0.2, "dist": 6.0, "score": 0.5 if wrong else 0.1, "lab": mine}
+        c_ot = {"det": p_ot, "t": 0.1, "z": 2.9, "perp": 0.3, "dist": 5.0, "score": 0.2 if wrong else 0.9, "lab": other}
+        cands = sorted([c_me, c_ot], key=lambda c: c["score"])
+        res = {"shooter": cands[0]["det"], "why": "flight3d", "tau": cands[0]["t"], "info": {}, "cands": cands,
+               "labs": [mine, other, mine, other]}
+        entries.append({"team": team, "res": res, "me": p_me})
+    msg = cli._team_pick(entries)
+    assert "바꾼 슛 2개" in msg, msg
+    assert all(e["res"]["shooter"] is e["me"] for e in entries)
+    assert entries[0]["res"]["why"] == "flight3d_team" and entries[2]["res"]["why"] == "flight3d"
