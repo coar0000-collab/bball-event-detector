@@ -115,6 +115,7 @@ def test_shot_moment_cli(tmp_path, capsys):
     with open(tmp_path / "ev.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["t_event", "ft_guess", "t_sec"])
         w.writeheader()
+        w.writerow({"t_event": "", "ft_guess": "FG", "t_sec": ""})  # 시각 빈 줄도 출력에서 제자리
         w.writerow({"t_event": 25.0, "ft_guess": "FG", "t_sec": 17.8})
         w.writerow({"t_event": 50.0, "ft_guess": "FT", "t_sec": ""})
     out = tmp_path / "o.csv"
@@ -123,8 +124,9 @@ def test_shot_moment_cli(tmp_path, capsys):
               "--out", str(out)])
     txt = capsys.readouterr().out
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
-    assert float(rows[0]["made_t"]) == 20.0 and float(rows[0]["shot_t"]) == 18.0 and float(rows[0]["shot_t_err"]) == 0.2, txt
-    assert rows[1].get("made_t", "") == ""
+    assert [r["t_event"] for r in rows] == ["", "25.0", "50.0"]
+    assert float(rows[1]["made_t"]) == 20.0 and float(rows[1]["shot_t"]) == 18.0 and float(rows[1]["shot_t_err"]) == 0.2, txt
+    assert rows[2].get("made_t", "") == ""
     assert "0.5초 안 1/1" in txt
 
 
@@ -172,3 +174,11 @@ def test_gate_answers_only_confident_rows(tmp_path, capsys):
     assert got["70"] == ("handover", "perp", "")
     msg = capsys.readouterr().out
     assert "답한 것 맞음 2 틀림 0" in msg and "다 2점이라 적으면 1 맞음" in msg
+    # --min-votes 는 judge-shots 가 적는 ff_votes 를 읽음
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_sec", "court_points", "ff_votes"])
+        w.writerows([("1", "2", "3"), ("2", "2", "1")])
+    cli.main(["gate", "--judged", str(p), "--min-votes", "2", "--out", str(out)])
+    got = {r["t_sec"]: r["gate"] for r in csv.DictReader(open(out, encoding="utf-8-sig"))}
+    assert got == {"1": "answer", "2": "handover"}

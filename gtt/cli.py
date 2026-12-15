@@ -261,7 +261,7 @@ def cmd_shot_moment(a):
 
     tg, sg = CK.load(a.game_clock)
     tsc, ssc = CK.load(a.shot_clock)
-    out, diffs, how = [], [], {}
+    diffs, how = [], {}
     rows = SC.read_csv(a.events)
 
     def t_of(r):
@@ -271,9 +271,9 @@ def cmd_shot_moment(a):
             return None
 
     used = []  # (점수판 시각, 쓴 멈춘 순간): 앞 득점이 쓴 멈춤은 다음 득점이 못 씀 (같은 순간 바뀐 득점끼리는 예외)
-    for r in sorted(rows, key=lambda r: (t_of(r) is None, t_of(r) or 0.0)):
-        r2 = dict(r)
-        out.append(r2)
+    out = [dict(r) for r in rows]  # 출력 줄 순서는 입력 그대로, 처리만 시각 순
+    for i in sorted(range(len(rows)), key=lambda i: (t_of(rows[i]) is None, t_of(rows[i]) or 0.0)):
+        r, r2 = rows[i], out[i]
         te = t_of(r)
         if te is None:
             continue
@@ -302,10 +302,12 @@ def cmd_shot_moment(a):
 def _gate_row(r, a):
     """한 줄을 문에 걸어 (답할지, 까닭). 필요한 값이 비면 넘김 — 짐작하지 않는다."""
     def num(k):
-        try:
-            return float(r.get(k, ""))
-        except (TypeError, ValueError):
-            return None
+        for kk in k.split("|"):  # 앞 열이 비면 다음 열
+            try:
+                return float(r.get(kk, ""))
+            except (TypeError, ValueError):
+                continue
+        return None
 
     if a.ft_col and str(r.get(a.ft_col, "")).upper() == "FT":
         return True, "ft"
@@ -319,7 +321,7 @@ def _gate_row(r, a):
     checks = [("auto_ray_perp_m", a.max_perp, lambda v, x: v <= x, "perp"),
               ("auto_3d_px", a.max_3d_px, lambda v, x: v <= x, "fit3d"),
               ("auto_flight_pts", a.min_flight_pts, lambda v, x: v >= x, "flight_pts"),
-              ("h_votes", a.min_votes, lambda v, x: v >= x, "votes"),
+              ("ff_votes|h_votes", a.min_votes, lambda v, x: v >= x, "votes"),  # judge-shots 는 ff_votes 에 적음
               ("ff_score", a.min_ff_score, lambda v, x: v >= x, "ff_score"),
               ("made_lag", a.max_made_lag, lambda v, x: v <= x, "lag")]
     for k, x, ok, name in checks:
@@ -3367,7 +3369,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--z-ref", type=float, default=2.2)
     q.add_argument("--max-3d-px", type=float, default=None, help="auto_3d_px 가 이 px 이하일 때만")
     q.add_argument("--min-flight-pts", type=float, default=None, help="auto_flight_pts 가 이 이상일 때만")
-    q.add_argument("--min-votes", type=float, default=None, help="h_votes 가 이 이상일 때만")
+    q.add_argument("--min-votes", type=float, default=None, help="ff_votes(없으면 h_votes)가 이 이상일 때만")
     q.add_argument("--min-ff-score", type=float, default=None, help="ff_score(화면 일치율)가 이 이상일 때만")
     q.add_argument("--max-made-lag", type=float, default=None, help="made_lag(샷클록 멈춤→점수판) 가 이 초 이하일 때만")
     q.add_argument("--min-margin", type=float, default=None, help="|margin_m| 이 이 m 이상일 때만 (라인 가까우면 넘김)")
